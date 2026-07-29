@@ -1,4 +1,4 @@
-# Full Terminal-Bench 2.1 release-6 evaluation for the dev-georgios runner.
+# Full Terminal-Bench 2.1 release-6 evaluation for the dedicated-eval-host runner.
 jobs_dir: .nanocodex/harbor/jobs
 
 agents:

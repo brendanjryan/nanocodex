@@ -248,7 +248,7 @@ the exact historical checkpoint.
 From a directory containing `OPENAI_API_KEY` in `.env`:
 
 ```sh
-cargo run --manifest-path /Users/georgios/github/gakonst/nanocodex-stored-forks/examples/Cargo.toml \
+cargo run --manifest-path /path/to/nanocodex-stored-forks/examples/Cargo.toml \
   --release --bin fork-checkpoint-bench
 ```
 
@@ -271,7 +271,7 @@ then run:
 python3 benchmarks/stock_codex_fork_bench.py \
   --app-server /path/to/codex-app-server \
   --source-commit 3e2f79727a \
-  --cwd /Users/georgios/github/gakonst/nanocodex-stored-forks
+  --cwd /path/to/nanocodex-stored-forks
 ```
 
 The stock harness emits machine-readable JSON for each run.
