@@ -39,7 +39,7 @@ use uuid::Uuid;
 pub use crate::codex::CodexToolMode;
 
 use crate::{
-    AgentResult, AtifBuilder, AtifSource, AtifStep, AtifToolCall, AtifTrajectory,
+    AgentResult, AtifBuilder, AtifSource, AtifStep, AtifToolCall, AtifTrajectory, AttemptScorer,
     CodexCommandOutput, CodexCommandRunner, CodexCommandRunnerError, CodexCommandStatus, CodexExec,
     EvalAttemptOutcome, EvalEventKind, EvalEventStream, EvalExceptionKind, EvalOutcome, EvalStatus,
     Evaluator, EvaluatorBuilder, MeasurementCompleteness, ResponsesCaptureProxy,
@@ -124,7 +124,7 @@ const COMPARISON_FILE: &str = "comparison.json";
 const COMPARISON_SCHEMA_VERSION: u32 = 16;
 const SWEEP_MANIFEST_FILE: &str = "differential-sweep.json";
 const SWEEP_LOCK_FILE: &str = ".differential-sweep.lock";
-const SWEEP_MANIFEST_SCHEMA_VERSION: u32 = 3;
+const SWEEP_MANIFEST_SCHEMA_VERSION: u32 = 4;
 const PROGRESS_FILE: &str = "progress.jsonl";
 const PROGRESS_SCHEMA_VERSION: u32 = 1;
 const PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
@@ -784,6 +784,8 @@ struct DifferentialSweepProfile {
     thinking: String,
     nanocodex_tool_mode: String,
     codex_tool_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scorer: Option<crate::ScorerIdentity>,
 }
 
 struct DifferentialSweepGuard {
@@ -975,6 +977,8 @@ struct ComparisonPolicy {
     verifier: &'static str,
     stable_bench_docs_sha: Option<String>,
     stable_bench_mcp_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scorer: Option<crate::ScorerIdentity>,
 }
 
 fn stable_bench_docs_sha(task: &Task) -> InternalResult<String> {
@@ -3272,7 +3276,7 @@ fn differential_sweep_manifest(
     tasks: &[Task],
     profiles: &[DifferentialProfile],
     trials: usize,
-) -> DifferentialSweepManifest {
+) -> InternalResult<DifferentialSweepManifest> {
     let mut tasks = tasks
         .iter()
         .map(|task| DifferentialSweepTask {
@@ -3282,8 +3286,11 @@ fn differential_sweep_manifest(
         })
         .collect::<Vec<_>>();
     tasks.sort_unstable();
-    let profiles = differential_sweep_profiles(profiles);
-    DifferentialSweepManifest {
+    let profiles = differential_sweep_profiles(
+        profiles,
+        inner.verifier_profile == VmVerifierProfile::StableBenchV1,
+    )?;
+    Ok(DifferentialSweepManifest {
         schema_version: SWEEP_MANIFEST_SCHEMA_VERSION,
         comparison_schema_version: COMPARISON_SCHEMA_VERSION,
         model: MODEL.to_owned(),
@@ -3294,16 +3301,24 @@ fn differential_sweep_manifest(
         nanocodex_sha256: inner.nanocodex_build.sha256.clone(),
         codex_sha256: inner.codex_sha256.clone(),
         codex_code_mode_host_sha256: inner.codex_release.code_mode_host_sha256.clone(),
-    }
+    })
 }
 
-fn differential_sweep_profiles(profiles: &[DifferentialProfile]) -> Vec<DifferentialSweepProfile> {
+fn differential_sweep_profiles(
+    profiles: &[DifferentialProfile],
+    stable_bench: bool,
+) -> InternalResult<Vec<DifferentialSweepProfile>> {
     profiles
         .iter()
-        .map(|profile| DifferentialSweepProfile {
-            thinking: profile.thinking.as_str().to_owned(),
-            nanocodex_tool_mode: profile.nanocodex_tool_mode.as_str().to_owned(),
-            codex_tool_mode: profile.codex_tool_mode.as_str().to_owned(),
+        .map(|profile| {
+            Ok(DifferentialSweepProfile {
+                thinking: profile.thinking.as_str().to_owned(),
+                nanocodex_tool_mode: profile.nanocodex_tool_mode.as_str().to_owned(),
+                codex_tool_mode: profile.codex_tool_mode.as_str().to_owned(),
+                scorer: stable_bench
+                    .then(|| StableBenchJudge::identity_for(profile.thinking.as_str()))
+                    .transpose()?,
+            })
         })
         .collect()
 }
@@ -3329,7 +3344,7 @@ fn prepare_differential_sweep(
         )
     })?;
     let guard = DifferentialSweepGuard { _lock: lock };
-    let expected = differential_sweep_manifest(inner, tasks, profiles, trials);
+    let expected = differential_sweep_manifest(inner, tasks, profiles, trials)?;
     let manifest_path = inner.output.join(SWEEP_MANIFEST_FILE);
     if manifest_path.is_file() {
         let bytes = fs::read(&manifest_path).wrap_err_with(|| {
@@ -4463,8 +4478,9 @@ impl DifferentialComparison {
         }
 
         let nanocodex = nanocodex.thinking(thinking);
-        let score_augmenter = (verifier_profile == VmVerifierProfile::StableBenchV1)
-            .then(|| Arc::new(StableBenchJudge::new(nanocodex.clone())));
+        let scorer = (verifier_profile == VmVerifierProfile::StableBenchV1)
+            .then(|| StableBenchJudge::new(nanocodex.clone(), thinking.as_str()))
+            .transpose()?;
         let nanocodex_memory = Arc::new(OnceLock::<VmAttemptMemory>::new());
         let nanocodex_memory_slot = Arc::clone(&nanocodex_memory);
         let nanocodex_evaluator = Evaluator::new_builder(nanocodex.clone())
@@ -4476,8 +4492,8 @@ impl DifferentialComparison {
                     runtime.nanocodex_with_tool_mode(builder, nanocodex_tool_mode)
                 },
             );
-        let nanocodex_evaluator = if let Some(augmenter) = &score_augmenter {
-            nanocodex_evaluator.score_augmenter(augmenter.clone())
+        let nanocodex_evaluator = if let Some(scorer) = &scorer {
+            nanocodex_evaluator.post_verifier_scorer(scorer.clone())
         } else {
             nanocodex_evaluator
         };
@@ -4502,8 +4518,8 @@ impl DifferentialComparison {
                     codex_progress.clone(),
                 )
             });
-        let codex_evaluator = if let Some(augmenter) = &score_augmenter {
-            codex_evaluator.score_augmenter(augmenter.clone())
+        let codex_evaluator = if let Some(scorer) = &scorer {
+            codex_evaluator.post_verifier_scorer(scorer.clone())
         } else {
             codex_evaluator
         };
@@ -4630,6 +4646,7 @@ impl DifferentialComparison {
                 },
                 stable_bench_docs_sha,
                 stable_bench_mcp_url,
+                scorer: scorer.as_ref().map(|scorer| scorer.identity().clone()),
             },
             started_at,
             finished_at: Utc::now(),
@@ -5507,6 +5524,25 @@ impl ArmReport {
         api_capture_required: bool,
     ) -> Self {
         let attempt_directory = outcome_directory(&outcome);
+        let scorer_error = outcome.scored().and_then(|result| {
+            result
+                .verifier
+                .scorer_reports
+                .iter()
+                .find(|report| report.status == crate::ScorerStatus::Failed)
+                .map(|report| {
+                    report.diagnostic.as_ref().map_or_else(
+                        || format!("post-verifier scorer {} failed", report.identity.name()),
+                        |diagnostic| {
+                            format!(
+                                "post-verifier scorer {} failed: {}",
+                                report.identity.name(),
+                                diagnostic.message
+                            )
+                        },
+                    )
+                })
+        });
         let (codex_events, codex_stderr, codex_summary) = if codex_artifacts {
             (
                 retained_file(attempt_directory.join("agent/codex-events.jsonl")),
@@ -5544,7 +5580,7 @@ impl ArmReport {
             codex_events,
             codex_stderr,
             codex_summary,
-            operational_error: None,
+            operational_error: scorer_error,
             event_error,
             memory: None,
             outcome: Some(outcome),
@@ -9012,6 +9048,7 @@ mod tests {
                 thinking: "medium".to_owned(),
                 nanocodex_tool_mode: "code_mode_only".to_owned(),
                 codex_tool_mode: "code_mode_only".to_owned(),
+                scorer: None,
             }],
             nanocodex_sha256: "nano-sha".to_owned(),
             codex_sha256: "codex-sha".to_owned(),
@@ -9320,8 +9357,10 @@ mod tests {
                 CodexToolMode::CodeModeOnly,
             ),
         ];
-        let retained = differential_sweep_profiles(&profiles);
-        let reversed = differential_sweep_profiles(&profiles.into_iter().rev().collect::<Vec<_>>());
+        let retained = differential_sweep_profiles(&profiles, false).unwrap();
+        let reversed =
+            differential_sweep_profiles(&profiles.into_iter().rev().collect::<Vec<_>>(), false)
+                .unwrap();
 
         assert_eq!(retained[0].nanocodex_tool_mode, "code_mode");
         assert_eq!(retained[1].nanocodex_tool_mode, "code_mode_only");
@@ -9701,6 +9740,7 @@ mod tests {
             &EvalEventKind::VerifierCompleted(VerifierResult {
                 exit_code: 0,
                 rewards: [("task_reward".to_owned(), 1.0)].into(),
+                scorer_reports: Vec::new(),
             }),
         );
         recorder.finish(progress).await.unwrap();
