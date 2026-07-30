@@ -85,6 +85,7 @@ pub mod harbor;
 mod job;
 mod native;
 mod result;
+mod stable_bench;
 mod sweep;
 mod task;
 #[cfg(any(
@@ -122,11 +123,11 @@ pub use result::{
 };
 pub use sweep::{AgentId, AgentIdError, Sweep, SweepBuilder, SweepError};
 pub use task::{
-    NetworkPolicy, OciImage, Resources, Task, TaskLoadError, Verifier, VerifierCollect,
-    VerifierEnvironmentMode,
+    NetworkPolicy, OciImage, Resources, Task, TaskArtifact, TaskLoadError, Verifier,
+    VerifierCollect, VerifierEnvironmentMode,
 };
 #[cfg(any(
     all(target_os = "linux", not(target_env = "musl")),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
-pub use vm::{CachePolicy, VmResources, VmResourcesBuilder, VmResourcesError};
+pub use vm::{CachePolicy, VmResources, VmResourcesBuilder, VmResourcesError, VmVerifierProfile};

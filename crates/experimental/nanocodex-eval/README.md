@@ -183,3 +183,110 @@ scheduling, verification, persistence, and comparison remain library-owned.
 Local retained state has one current schema. Resume requires an exact current
 manifest; old run directories are not upgraded in place. Published Harbor
 reading remains a separate interoperability boundary.
+
+### StableBench v1
+
+StableBench's checked-in tasks do not contain the pinned Tempo documentation
+sidecar. The Tempo harness stages that immutable input immediately before a
+run. To reproduce the suite revision introduced with StableBench v1, first
+stage it from the Tempo evaluator checkout (the helper also fetches the docs
+revision in `config/tempo-docs.lock.json`):
+
+```sh
+git -C /data/tempo-evals checkout 45d044ef
+cd /data/tempo-evals
+uv sync
+uv run python - <<'PY'
+from pathlib import Path
+import shutil
+
+from scripts.run_benchmark import docs_source, ensure_docs_bundle, stage_task_datasets
+
+root = Path(".cache/nanocodex-stable-bench-v1")
+shutil.rmtree(root, ignore_errors=True)
+stage_task_datasets(root, ensure_docs_bundle(docs_source({})))
+print((root / "tasks" / "tempo-v1").resolve())
+PY
+```
+
+Use the printed directory as Nanoeval's suite. The Docs treatment gives both
+arms the staged `docs.tempo.xyz` snapshot. The v1 GHCR images are amd64-only,
+so run this revision on an x86_64 eval host:
+
+```sh
+nanocodex eval diff \
+  --suite /data/tempo-evals/.cache/nanocodex-stable-bench-v1/tasks/tempo-v1 \
+  --codex-bin /opt/codex/codex-x86_64-unknown-linux-musl \
+  --stable-bench-v1 \
+  --trials 5
+```
+
+Add the exact Tempo MCP endpoint to both arms for the MCP treatment:
+
+```sh
+nanocodex eval diff \
+  --suite /data/tempo-evals/.cache/nanocodex-stable-bench-v1/tasks/tempo-v1 \
+  --codex-bin /opt/codex/codex-x86_64-unknown-linux-musl \
+  --stable-bench-v1 \
+  --stable-bench-mcp \
+  --trials 5
+```
+
+Nanoeval runs the task-owned deterministic onchain verifier and records its
+binary `correctness` reward. A fresh, tool-less Nanocodex session then grades
+only the rubric-declared submission files and emits `quality`; failed
+correctness skips the model judge and forces quality to zero. The task's
+RewardKit/Anthropic quality judge is never invoked. The result retains the
+complete verifier logs, the pre-verification ATIF trajectory, judge events,
+raw judge output, and normalized named rewards for both arms.
+
+Both agents default to `code_mode_only`. To run normal Code Mode on both arms,
+select it explicitly:
+
+```sh
+nanocodex eval diff \
+  --suite /data/terminal-bench-2.1/tasks \
+  --codex-bin /opt/codex/codex-x86_64-unknown-linux-musl \
+  --nanocodex-tool-mode code-mode \
+  --codex-tool-mode code-mode
+```
+
+Mode lists pair positionally, with a singleton broadcast across the other
+side. A two-treatment sweep therefore runs each of the four implementations
+once per task and trial:
+
+```sh
+nanocodex eval diff \
+  --suite /data/terminal-bench-2.1/tasks \
+  --codex-bin /opt/codex/codex-x86_64-unknown-linux-musl \
+  --nanocodex-tool-mode code-mode,code-mode-only \
+  --codex-tool-mode code-mode,code-mode-only
+```
+
+Both commands use the same central CLI auth and model flags. Authentication
+selection is, in order: `--api-key`, `--auth-file`, the default Codex auth
+file, `OPENAI_API_KEY`, then the default auth-file path. Normal agent sessions
+retain their standard defaults; eval defaults to medium thinking with web
+search disabled unless the flags or a resumed invocation say otherwise.
+
+The remaining command surface manages the same retained evidence:
+
+```sh
+nanocodex eval prepare --suite /data/terminal-bench-2.1/tasks
+nanocodex eval task /data/terminal-bench-2.1/tasks/example --prompt
+nanocodex eval inspect .nanocodex/evals/JOB --full
+nanocodex eval compare .nanocodex/evals/JOB
+nanocodex eval cleanup .nanocodex/evals/JOB --dry-run
+nanocodex eval vm --help
+```
+
+`eval diff` writes interleaved live progress while both lanes execute and
+retains the complete comparison, API exchanges, raw streams, derived ATIF,
+verifier output, and final workspaces for offline reanalysis.
+
+The ATIF summaries label their projection scope. Nanocodex lifecycle events
+contain both the model-visible Code Mode call and its nested tools, while the
+stock CLI stream exposes completed inner items. Those raw tool counts remain
+available but are not treated as directly comparable. The API event-loop
+comparison separately records the exact model-visible tool-call sequence for
+both arms and uses that sequence for parity claims.
