@@ -55,6 +55,39 @@ development instrument, not a general product ranking. The comparison links
 each disagreement back to its retained trial so compatibility gaps can be
 inspected directly.
 
+### Live eval view
+
+The Evals route switches from its static published snapshot to a live,
+runner-independent task matrix when the local evidence endpoint is available.
+Start the read-only server with one or more differential sweep output or parent
+directories:
+
+```bash
+npm run evals:server -- \
+  --static dist-evals \
+  /path/to/eval-data/runs/wave-a/output/sweep \
+  /path/to/eval-data/runs/wave-b/output/sweep
+```
+
+Build the standalone bundle first with `npm run evals:build`; `--static` serves
+it and the API from one process. For development, use `npm run evals:dev`, or
+run the complete website normally. Both proxy `/api/evals` to
+`http://127.0.0.1:8788`; set `NANOCODEX_EVALS_API` to use another endpoint.
+The browser receives an initial snapshot and subsequent updates over
+server-sent events, with automatic reconnect after an interruption.
+
+The server reads durable manifests, compact comparison reports, and the latest
+progress heartbeat. It folds infrastructure replacement chains back into their
+original trial coordinate, ignores cleaned reportless restart tombstones, and
+reports host CPU, memory, swap, and filesystem capacity. It does not serve raw
+prompts, reasoning, tool output, workspaces, or secrets. Completed reports are
+cached in memory; only live progress files are reread, so watching the dashboard
+does not interfere with VM disk cleanup or shared image/runtime caches.
+
+For tailnet-only access from the eval host, keep both processes bound to
+loopback and proxy the Vite port with Tailscale Serve. Inspect the host's
+existing Serve configuration before adding the route.
+
 The homepage is also a real embedded-agent demo with three deliberately thin
 layers:
 

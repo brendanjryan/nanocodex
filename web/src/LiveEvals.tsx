@@ -1,0 +1,469 @@
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  CircleDashed,
+  Cpu,
+  Gauge,
+  HardDrive,
+  MemoryStick,
+  Radio,
+  RotateCw,
+  Search,
+  Server,
+  X,
+} from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+
+type HealthStatus = "healthy" | "degraded" | "stalled";
+type CellState = "queued" | "running" | "retrying" | "completed" | "stale";
+type ArmState = "queued" | "running" | "passed" | "failed" | "error" | "unknown";
+type MatrixFilter = "all" | "active" | "issues" | "complete";
+
+type LivePhase = {
+  phase: string;
+  kind: string;
+  summary: string | null;
+  elapsedMs: number;
+  observedAt: string | null;
+};
+
+type LiveCell = {
+  trial: number;
+  state: CellState;
+  attempts: number;
+  classification: string | null;
+  nanocodex: ArmState;
+  codex: ArmState;
+  nanocodexPhase: LivePhase | null;
+  codexPhase: LivePhase | null;
+  updatedAt: string | null;
+  durationMs: number | null;
+  message: string | null;
+};
+
+type LiveRow = {
+  taskName: string;
+  taskLabel: string;
+  taskDigest: string;
+  profile: string;
+  profileLabel: string;
+  thinking: string;
+  nanocodexToolMode: string;
+  codexToolMode: string;
+  cells: LiveCell[];
+};
+
+export type LiveEvalSnapshot = {
+  schemaVersion: number;
+  sequence: number;
+  observedAt: string;
+  sourceCount: number;
+  health: {
+    status: HealthStatus;
+    statusMessage: string;
+    evidenceAgeMs: number | null;
+    completions5m: number;
+    infrastructure15m: number;
+    host: {
+      logicalCpus: number;
+      cpuPercent: number | null;
+      load1: number;
+      totalBytes: number;
+      availableBytes: number;
+      swapTotalBytes: number;
+      swapUsedBytes: number;
+      diskTotalBytes: number | null;
+      diskAvailableBytes: number | null;
+    };
+  };
+  summary: {
+    total: number;
+    completed: number;
+    running: number;
+    retrying: number;
+    queued: number;
+    stale: number;
+    bothPassed: number;
+    nanocodexOnly: number;
+    codexOnly: number;
+    neitherPassed: number;
+  };
+  rows: LiveRow[];
+  recentFailures: Array<{
+    taskName: string;
+    trial: number;
+    profileLabel: string;
+    classification: string;
+    nanocodex: string;
+    codex: string;
+    message: string | null;
+    finishedAt: string | null;
+  }>;
+};
+
+type LiveEvalConnection = {
+  availability: "checking" | "available" | "unavailable";
+  connected: boolean;
+  snapshot: LiveEvalSnapshot | null;
+};
+
+export function useLiveEvalSnapshot(): LiveEvalConnection {
+  const [state, setState] = useState<LiveEvalConnection>({
+    availability: "checking",
+    connected: false,
+    snapshot: null,
+  });
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let events: EventSource | null = null;
+    let retry: number | null = null;
+    const connect = () => {
+      fetch("/api/evals", { cache: "no-store", signal: controller.signal })
+        .then((response) => {
+          if (!response.ok) throw new Error(`live eval endpoint returned ${response.status}`);
+          return response.json() as Promise<LiveEvalSnapshot>;
+        })
+        .then((snapshot) => {
+          setState({ availability: "available", connected: true, snapshot });
+          events = new EventSource("/api/evals/events");
+          events.addEventListener("snapshot", (event) => {
+            const next = JSON.parse((event as MessageEvent<string>).data) as LiveEvalSnapshot;
+            setState({ availability: "available", connected: true, snapshot: next });
+          });
+          events.onopen = () =>
+            setState((current) => ({ ...current, availability: "available", connected: true }));
+          events.onerror = () =>
+            setState((current) => ({ ...current, availability: "available", connected: false }));
+        })
+        .catch((error) => {
+          if (error instanceof DOMException && error.name === "AbortError") return;
+          setState({ availability: "unavailable", connected: false, snapshot: null });
+          retry = window.setTimeout(connect, 2_000);
+        });
+    };
+    connect();
+    return () => {
+      controller.abort();
+      if (retry !== null) window.clearTimeout(retry);
+      events?.close();
+    };
+  }, []);
+
+  return state;
+}
+
+function formatDuration(milliseconds: number | null) {
+  if (milliseconds === null) return "—";
+  if (milliseconds < 1_000) return `${Math.round(milliseconds)}ms`;
+  const seconds = milliseconds / 1_000;
+  if (seconds < 60) return `${seconds.toFixed(seconds < 10 ? 1 : 0)}s`;
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}m ${Math.round(seconds % 60)}s`;
+}
+
+function formatAge(milliseconds: number | null) {
+  if (milliseconds === null) return "no evidence";
+  if (milliseconds < 1_000) return "now";
+  if (milliseconds < 60_000) return `${Math.floor(milliseconds / 1_000)}s ago`;
+  return `${Math.floor(milliseconds / 60_000)}m ago`;
+}
+
+function formatBytes(bytes: number | null) {
+  if (bytes === null) return "—";
+  if (bytes >= 1024 ** 4) return `${(bytes / 1024 ** 4).toFixed(1)} TiB`;
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+  return `${(bytes / 1024 ** 2).toFixed(0)} MiB`;
+}
+
+function percent(part: number | null, total: number | null) {
+  if (part === null || total === null || total === 0) return "—";
+  return `${Math.round((part / total) * 100)}%`;
+}
+
+function cellTitle(row: LiveRow, cell: LiveCell) {
+  const lines = [
+    `${row.taskLabel} · ${row.profileLabel}${cell.trial}`,
+    `${cell.state}${cell.classification ? ` · ${cell.classification.replaceAll("_", " ")}` : ""}`,
+    `Nanocodex: ${cell.nanocodexPhase?.phase ?? cell.nanocodex}`,
+    `Codex: ${cell.codexPhase?.phase ?? cell.codex}`,
+    `Attempts: ${cell.attempts || 0} · elapsed ${formatDuration(cell.durationMs)}`,
+  ];
+  if (cell.message) lines.push(cell.message);
+  return lines.join("\n");
+}
+
+function rowMatchesFilter(row: LiveRow, filter: MatrixFilter) {
+  if (filter === "all") return true;
+  if (filter === "active") return row.cells.some((cell) => cell.state === "running");
+  if (filter === "issues") {
+    return row.cells.some((cell) => ["retrying", "stale"].includes(cell.state));
+  }
+  return row.cells.every((cell) => cell.state === "completed");
+}
+
+function ArmMark({ label, state }: { label: string; state: ArmState }) {
+  return (
+    <span className={`live-arm-mark ${state}`} aria-label={`${label}: ${state}`}>
+      <span>{label}</span>
+    </span>
+  );
+}
+
+function CellDetail({ row, cell, onClose }: { row: LiveRow; cell: LiveCell; onClose: () => void }) {
+  return (
+    <aside className={`live-cell-detail ${cell.state}`} aria-label="Selected evaluation coordinate">
+      <header>
+        <div>
+          <p className="eyebrow">{row.thinking} effort · {row.profileLabel}{cell.trial}</p>
+          <h2>{row.taskLabel}</h2>
+        </div>
+        <button type="button" className="icon-button" onClick={onClose} aria-label="Close detail">
+          <X aria-hidden="true" />
+        </button>
+      </header>
+      <div className="live-cell-detail-status">
+        <strong>{cell.state}</strong>
+        <span>{cell.classification?.replaceAll("_", " ") ?? "awaiting evidence"}</span>
+        <span>{cell.attempts || 0} attempt{cell.attempts === 1 ? "" : "s"}</span>
+        <span>{formatDuration(cell.durationMs)}</span>
+      </div>
+      <div className="live-arm-details">
+        <section>
+          <span className={`live-arm-state ${cell.nanocodex}`}>N</span>
+          <div>
+            <strong>Nanocodex · {cell.nanocodexPhase?.phase ?? cell.nanocodex}</strong>
+            <p>{cell.nanocodexPhase?.summary ?? "No live phase detail"}</p>
+          </div>
+        </section>
+        <section>
+          <span className={`live-arm-state ${cell.codex}`}>C</span>
+          <div>
+            <strong>Codex · {cell.codexPhase?.phase ?? cell.codex}</strong>
+            <p>{cell.codexPhase?.summary ?? "No live phase detail"}</p>
+          </div>
+        </section>
+      </div>
+      {cell.message ? <p className="live-cell-message"><AlertTriangle aria-hidden="true" /> {cell.message}</p> : null}
+    </aside>
+  );
+}
+
+export function LiveEvals({ connection }: { connection: LiveEvalConnection }) {
+  const snapshot = connection.snapshot!;
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<MatrixFilter>("all");
+  const [selected, setSelected] = useState<{ row: LiveRow; cell: LiveCell } | null>(null);
+  const normalizedQuery = query.trim().toLowerCase();
+  const visibleRows = useMemo(
+    () =>
+      snapshot.rows.filter(
+        (row) =>
+          (!normalizedQuery || row.taskName.toLowerCase().includes(normalizedQuery)) &&
+          rowMatchesFilter(row, filter),
+      ),
+    [filter, normalizedQuery, snapshot.rows],
+  );
+  const completionPercent = snapshot.summary.total
+    ? (snapshot.summary.completed / snapshot.summary.total) * 100
+    : 0;
+  const trialCount = Math.max(0, ...snapshot.rows.map((row) => row.cells.length));
+  const host = snapshot.health.host;
+  const memoryUsed = host.totalBytes - host.availableBytes;
+  const diskUsed =
+    host.diskTotalBytes !== null && host.diskAvailableBytes !== null
+      ? host.diskTotalBytes - host.diskAvailableBytes
+      : null;
+
+  return (
+    <div className="live-evals">
+      <section className="live-evals-hero page-grid">
+        <div>
+          <p className="eyebrow"><Radio aria-hidden="true" /> Live retained evidence</p>
+          <h1>Evals</h1>
+          <p>
+            Every task, treatment, and repetition in one durable matrix. Cells update as model,
+            tool, verifier, retry, and completion evidence lands on disk.
+          </p>
+        </div>
+        <div className={`live-health-callout ${snapshot.health.status}`}>
+          <span className="live-health-pulse" />
+          <div>
+            <strong>{snapshot.health.status}</strong>
+            <p>{snapshot.health.statusMessage}</p>
+          </div>
+          <small>{connection.connected ? "streaming" : "reconnecting"} · {formatAge(snapshot.health.evidenceAgeMs)}</small>
+        </div>
+      </section>
+
+      <section className="live-health-strip page-grid" aria-label="Evaluation system health">
+        <div>
+          <Activity aria-hidden="true" />
+          <span>Throughput</span>
+          <strong>{snapshot.health.completions5m}</strong>
+          <small>attempts / 5m</small>
+        </div>
+        <div>
+          <Gauge aria-hidden="true" />
+          <span>Active</span>
+          <strong>{snapshot.summary.running}</strong>
+          <small>{snapshot.summary.stale} stale</small>
+        </div>
+        <div>
+          <Cpu aria-hidden="true" />
+          <span>Host CPU</span>
+          <strong>{host.cpuPercent === null ? "warming" : `${Math.round(host.cpuPercent)}%`}</strong>
+          <small>load {host.load1.toFixed(1)} / {host.logicalCpus}</small>
+        </div>
+        <div>
+          <MemoryStick aria-hidden="true" />
+          <span>Memory</span>
+          <strong>{percent(memoryUsed, host.totalBytes)}</strong>
+          <small>{formatBytes(host.availableBytes)} available</small>
+        </div>
+        <div>
+          <Server aria-hidden="true" />
+          <span>Swap</span>
+          <strong>{percent(host.swapUsedBytes, host.swapTotalBytes)}</strong>
+          <small>{formatBytes(host.swapUsedBytes)} used</small>
+        </div>
+        <div>
+          <HardDrive aria-hidden="true" />
+          <span>Eval disk</span>
+          <strong>{percent(diskUsed, host.diskTotalBytes)}</strong>
+          <small>{formatBytes(host.diskAvailableBytes)} available</small>
+        </div>
+      </section>
+
+      <section className="live-progress page-grid" aria-label="Sweep progress">
+        <header>
+          <div>
+            <span>Valid matched coordinates</span>
+            <strong>{snapshot.summary.completed.toLocaleString()} / {snapshot.summary.total.toLocaleString()}</strong>
+          </div>
+          <div className="live-progress-counts">
+            <span><i className="running" /> {snapshot.summary.running} running</span>
+            <span><i className="retrying" /> {snapshot.summary.retrying} retrying</span>
+            <span><i className="queued" /> {snapshot.summary.queued} queued</span>
+          </div>
+        </header>
+        <div className="live-progress-track"><span style={{ width: `${completionPercent}%` }} /></div>
+      </section>
+
+      {selected ? (
+        <div className="page-grid">
+          <CellDetail row={selected.row} cell={selected.cell} onClose={() => setSelected(null)} />
+        </div>
+      ) : null}
+
+      <section className="live-matrix-section page-grid">
+        <header className="live-matrix-toolbar">
+          <div>
+            <p className="rail-label">CM / CMO · k={trialCount}</p>
+            <h2>Task matrix</h2>
+          </div>
+          <label className="live-eval-search">
+            <Search aria-hidden="true" />
+            <input
+              type="search"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="Filter tasks"
+              aria-label="Filter evaluation tasks"
+            />
+          </label>
+          <div className="live-filter" role="group" aria-label="Matrix filter">
+            {(["all", "active", "issues", "complete"] as MatrixFilter[]).map((option) => (
+              <button
+                type="button"
+                className={filter === option ? "is-active" : ""}
+                onClick={() => setFilter(option)}
+                key={option}
+              >
+                {option}
+              </button>
+            ))}
+          </div>
+        </header>
+
+        <div className="live-matrix-legend" aria-label="Matrix legend">
+          <span><i className="both" /> both passed</span>
+          <span><i className="nano" /> Nanocodex only</span>
+          <span><i className="codex" /> Codex only</span>
+          <span><i className="neither" /> neither passed</span>
+          <span><i className="running" /> running</span>
+          <span><i className="retrying" /> replacement</span>
+        </div>
+
+        <div className="live-matrix-scroll">
+          <table className="live-matrix">
+            <thead>
+              <tr>
+                <th>Task</th>
+                <th>Mode</th>
+                {Array.from({ length: trialCount }, (_, index) => <th key={index}>#{index + 1}</th>)}
+                <th>Done</th>
+              </tr>
+            </thead>
+            <tbody>
+              {visibleRows.map((row, index) => {
+                const firstTaskRow = index === 0 || visibleRows[index - 1].taskName !== row.taskName;
+                const taskRowCount = visibleRows.filter((candidate) => candidate.taskName === row.taskName).length;
+                return (
+                  <tr key={`${row.taskName}-${row.profile}`} className={!firstTaskRow ? "same-task" : ""}>
+                    {firstTaskRow ? <th rowSpan={taskRowCount} scope="rowgroup">{row.taskLabel}</th> : null}
+                    <th scope="row"><span>{row.profileLabel}</span><small>{row.thinking}</small></th>
+                    {row.cells.map((cell) => (
+                      <td key={cell.trial}>
+                        <button
+                          type="button"
+                          className={`live-matrix-cell ${cell.state} ${cell.classification ?? ""}`}
+                          title={cellTitle(row, cell)}
+                          onClick={() => setSelected({ row, cell })}
+                        >
+                          <span className="live-cell-number">{cell.trial}</span>
+                          <span className="live-cell-arms">
+                            <ArmMark label="N" state={cell.nanocodex} />
+                            <ArmMark label="C" state={cell.codex} />
+                          </span>
+                          {cell.attempts > 1 ? <span className="live-attempt-count"><RotateCw aria-hidden="true" />{cell.attempts}</span> : null}
+                        </button>
+                      </td>
+                    ))}
+                    <td className="live-row-total">
+                      {row.cells.filter((cell) => cell.state === "completed").length}/{row.cells.length}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section className="live-eval-footer page-grid">
+        <div>
+          <CheckCircle2 aria-hidden="true" />
+          <span>Both passed</span>
+          <strong>{snapshot.summary.bothPassed}</strong>
+        </div>
+        <div>
+          <CircleDashed aria-hidden="true" />
+          <span>Different outcomes</span>
+          <strong>{snapshot.summary.nanocodexOnly + snapshot.summary.codexOnly}</strong>
+        </div>
+        <div>
+          <AlertTriangle aria-hidden="true" />
+          <span>Infrastructure · 15m</span>
+          <strong>{snapshot.health.infrastructure15m}</strong>
+        </div>
+        <div>
+          <Radio aria-hidden="true" />
+          <span>Evidence sources</span>
+          <strong>{snapshot.sourceCount}</strong>
+        </div>
+      </section>
+    </div>
+  );
+}
