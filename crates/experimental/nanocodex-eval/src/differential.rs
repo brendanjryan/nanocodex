@@ -126,6 +126,7 @@ const PROGRESS_SCHEMA_VERSION: u32 = 1;
 const PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const PROGRESS_HEARTBEAT_SUMMARY_CHARS: usize = 64;
 const PROGRESS_SUMMARY_CHARS: usize = 180;
+const DIFFERENTIAL_UPPER_DISK_SUFFIX: &str = ".upper.ext4";
 const TRAJECTORY_FILE: &str = "agent/trajectory.json";
 const API_EXCHANGES_FILE: &str = "agent/api-exchanges.jsonl";
 const API_COMPARISON_FILE: &str = "api-comparison.json";
@@ -3274,8 +3275,68 @@ fn prepare_differential_sweep(
             }) as BoxError
         })?;
     }
+    let removed_upper_disks = cleanup_incomplete_differential_upper_disks(&inner.output)?;
+    if removed_upper_disks > 0 {
+        info!(
+            removed_upper_disks,
+            output = %inner.output.display(),
+            "removed writable VM disks left by interrupted differential comparisons"
+        );
+    }
     let summaries = scan_differential_reports(inner, &expected)?;
     Ok((guard, summaries))
+}
+
+fn cleanup_incomplete_differential_upper_disks(output: &Path) -> InternalResult<usize> {
+    let mut removed = 0;
+    for entry in fs::read_dir(output).wrap_err_with(|| {
+        format!(
+            "failed to scan differential sweep output {} for interrupted comparisons",
+            output.display()
+        )
+    })? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let comparison_directory = entry.path();
+        if comparison_directory.join(COMPARISON_FILE).is_file()
+            || !comparison_directory.join(PROGRESS_FILE).is_file()
+        {
+            continue;
+        }
+
+        let mut directories = vec![comparison_directory];
+        while let Some(directory) = directories.pop() {
+            for child in fs::read_dir(&directory).wrap_err_with(|| {
+                format!(
+                    "failed to scan interrupted comparison directory {}",
+                    directory.display()
+                )
+            })? {
+                let child = child?;
+                let file_type = child.file_type()?;
+                if file_type.is_dir() {
+                    directories.push(child.path());
+                } else if file_type.is_file()
+                    && child
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.ends_with(DIFFERENTIAL_UPPER_DISK_SUFFIX))
+                {
+                    let path = child.path();
+                    fs::remove_file(&path).wrap_err_with(|| {
+                        format!(
+                            "failed to remove writable VM disk left by interrupted comparison {}",
+                            path.display()
+                        )
+                    })?;
+                    removed += 1;
+                }
+            }
+        }
+    }
+    Ok(removed)
 }
 
 fn scan_differential_reports(
@@ -8297,7 +8358,8 @@ mod tests {
         DifferentialReportSummary, DifferentialSweepManifest, DifferentialSweepProfile,
         DifferentialSweepTask, Evaluator, InfrastructureReplacementState, LaneProgressState,
         ScheduledComparison, ShellPollingSummary, Task, ToolMode, TrajectoryProjection,
-        build_event_loop_trace, capture_proxy_vm_base_url, compare_api_exchanges,
+        build_event_loop_trace, capture_proxy_vm_base_url,
+        cleanup_incomplete_differential_upper_disks, compare_api_exchanges,
         detected_code_mode_empty_stdin_calls, detected_polling_turn, diff_json,
         differential_comparison_name, differential_pair_memory_mb,
         event_loop_difference_categories, first_client_metadata_difference, heartbeat_needed,
@@ -8336,6 +8398,69 @@ mod tests {
                 .await,
             Err(DifferentialBuildError::InvalidMemory)
         ));
+    }
+
+    #[test]
+    fn resumed_sweep_removes_only_interrupted_comparison_upper_disks() {
+        use std::os::unix::fs::symlink;
+
+        let output = tempdir().unwrap();
+        let interrupted = output.path().join("interrupted-comparison");
+        let completed = output.path().join("completed-comparison");
+        let unrelated = output.path().join("unrelated-assets");
+        let outside = tempdir().unwrap();
+        let outside_upper = outside.path().join("outside.upper.ext4");
+
+        fs::create_dir_all(interrupted.join("nanocodex/attempt")).unwrap();
+        fs::create_dir_all(interrupted.join("codex/attempt")).unwrap();
+        fs::write(interrupted.join(super::PROGRESS_FILE), b"started\n").unwrap();
+        fs::write(
+            interrupted.join("nanocodex/attempt/rootfs.upper.ext4"),
+            b"nanocodex",
+        )
+        .unwrap();
+        fs::write(
+            interrupted.join("codex/attempt/rootfs.upper.ext4"),
+            b"codex",
+        )
+        .unwrap();
+        fs::write(interrupted.join("codex/attempt/keep.txt"), b"evidence").unwrap();
+        fs::write(&outside_upper, b"outside").unwrap();
+        symlink(
+            &outside_upper,
+            interrupted.join("codex/attempt/linked.upper.ext4"),
+        )
+        .unwrap();
+
+        fs::create_dir_all(completed.join("nanocodex/attempt")).unwrap();
+        fs::write(completed.join(super::PROGRESS_FILE), b"completed\n").unwrap();
+        fs::write(completed.join(super::COMPARISON_FILE), b"{}").unwrap();
+        let completed_upper = completed.join("nanocodex/attempt/rootfs.upper.ext4");
+        fs::write(&completed_upper, b"completed").unwrap();
+
+        fs::create_dir_all(&unrelated).unwrap();
+        let unrelated_upper = unrelated.join("asset.upper.ext4");
+        fs::write(&unrelated_upper, b"asset").unwrap();
+
+        assert_eq!(
+            cleanup_incomplete_differential_upper_disks(output.path()).unwrap(),
+            2
+        );
+        assert!(
+            !interrupted
+                .join("nanocodex/attempt/rootfs.upper.ext4")
+                .exists()
+        );
+        assert!(!interrupted.join("codex/attempt/rootfs.upper.ext4").exists());
+        assert!(interrupted.join("codex/attempt/keep.txt").is_file());
+        assert!(
+            interrupted
+                .join("codex/attempt/linked.upper.ext4")
+                .is_symlink()
+        );
+        assert!(outside_upper.is_file());
+        assert!(completed_upper.is_file());
+        assert!(unrelated_upper.is_file());
     }
 
     #[test]
