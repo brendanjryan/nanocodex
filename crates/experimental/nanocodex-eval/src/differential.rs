@@ -120,7 +120,7 @@ const COMPARISON_FILE: &str = "comparison.json";
 const COMPARISON_SCHEMA_VERSION: u32 = 16;
 const SWEEP_MANIFEST_FILE: &str = "differential-sweep.json";
 const SWEEP_LOCK_FILE: &str = ".differential-sweep.lock";
-const SWEEP_MANIFEST_SCHEMA_VERSION: u32 = 2;
+const SWEEP_MANIFEST_SCHEMA_VERSION: u32 = 3;
 const PROGRESS_FILE: &str = "progress.jsonl";
 const PROGRESS_SCHEMA_VERSION: u32 = 1;
 const PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
@@ -767,7 +767,7 @@ struct DifferentialSweepTask {
     content_digest: String,
 }
 
-#[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 struct DifferentialSweepProfile {
     thinking: String,
     nanocodex_tool_mode: String,
@@ -3198,15 +3198,7 @@ fn differential_sweep_manifest(
         })
         .collect::<Vec<_>>();
     tasks.sort_unstable();
-    let mut profiles = profiles
-        .iter()
-        .map(|profile| DifferentialSweepProfile {
-            thinking: profile.thinking.as_str().to_owned(),
-            nanocodex_tool_mode: profile.nanocodex_tool_mode.as_str().to_owned(),
-            codex_tool_mode: profile.codex_tool_mode.as_str().to_owned(),
-        })
-        .collect::<Vec<_>>();
-    profiles.sort_unstable();
+    let profiles = differential_sweep_profiles(profiles);
     DifferentialSweepManifest {
         schema_version: SWEEP_MANIFEST_SCHEMA_VERSION,
         comparison_schema_version: COMPARISON_SCHEMA_VERSION,
@@ -3218,6 +3210,17 @@ fn differential_sweep_manifest(
         nanocodex_sha256: inner.nanocodex_build.sha256.clone(),
         codex_sha256: inner.codex_sha256.clone(),
     }
+}
+
+fn differential_sweep_profiles(profiles: &[DifferentialProfile]) -> Vec<DifferentialSweepProfile> {
+    profiles
+        .iter()
+        .map(|profile| DifferentialSweepProfile {
+            thinking: profile.thinking.as_str().to_owned(),
+            nanocodex_tool_mode: profile.nanocodex_tool_mode.as_str().to_owned(),
+            codex_tool_mode: profile.codex_tool_mode.as_str().to_owned(),
+        })
+        .collect()
 }
 
 fn prepare_differential_sweep(
@@ -8361,7 +8364,7 @@ mod tests {
         build_event_loop_trace, capture_proxy_vm_base_url,
         cleanup_incomplete_differential_upper_disks, compare_api_exchanges,
         detected_code_mode_empty_stdin_calls, detected_polling_turn, diff_json,
-        differential_comparison_name, differential_pair_memory_mb,
+        differential_comparison_name, differential_pair_memory_mb, differential_sweep_profiles,
         event_loop_difference_categories, first_client_metadata_difference, heartbeat_needed,
         heartbeat_summary, initial_differential_schedule, inspect_api_exchanges,
         join_differential_arms, memory_with_slack, newly_completed_lines,
@@ -9148,6 +9151,28 @@ mod tests {
         assert_eq!(replacements[0].profile, profiles[0]);
         assert_eq!(replacements[1].profile, profiles[1]);
         assert!(replacements.iter().all(|state| state.remaining == 2));
+    }
+
+    #[test]
+    fn differential_manifest_profile_order_is_execution_identity() {
+        let profiles = [
+            DifferentialProfile::new(
+                nanocodex_agent::Thinking::High,
+                ToolMode::CodeMode,
+                CodexToolMode::CodeMode,
+            ),
+            DifferentialProfile::new(
+                nanocodex_agent::Thinking::High,
+                ToolMode::CodeModeOnly,
+                CodexToolMode::CodeModeOnly,
+            ),
+        ];
+        let retained = differential_sweep_profiles(&profiles);
+        let reversed = differential_sweep_profiles(&profiles.into_iter().rev().collect::<Vec<_>>());
+
+        assert_eq!(retained[0].nanocodex_tool_mode, "code_mode");
+        assert_eq!(retained[1].nanocodex_tool_mode, "code_mode_only");
+        assert_ne!(retained, reversed);
     }
 
     #[test]
