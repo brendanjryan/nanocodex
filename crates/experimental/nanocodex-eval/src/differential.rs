@@ -8686,6 +8686,65 @@ mod tests {
     }
 
     #[test]
+    fn resumed_task_lane_starts_at_first_missing_trial_without_reordering_profiles() {
+        let task =
+            Task::load(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tasks/write-greeting"))
+                .unwrap();
+        let profiles = [
+            DifferentialProfile::new(
+                nanocodex_agent::Thinking::High,
+                ToolMode::CodeMode,
+                CodexToolMode::CodeMode,
+            ),
+            DifferentialProfile::new(
+                nanocodex_agent::Thinking::High,
+                ToolMode::CodeModeOnly,
+                CodexToolMode::CodeModeOnly,
+            ),
+        ];
+        let completed = (1..=6)
+            .map(|trial| DifferentialReportSummary {
+                task_name: task.name().to_owned(),
+                task_root: task.root().to_path_buf(),
+                task_content_digest: task.content_digest().to_owned(),
+                trial,
+                thinking: profiles[0].thinking().as_str().to_owned(),
+                nanocodex_tool_mode: profiles[0].nanocodex_tool_mode(),
+                codex_tool_mode: profiles[0].codex_tool_mode(),
+                classification: DifferentialClassification::BothPassed,
+                infrastructure_failure: false,
+                operational_error: false,
+                oom_detected: false,
+                memory_attempt: 1,
+                configured_guest_memory_mb: 256,
+                declared_guest_memory_mb: 256,
+                infrastructure_replacement_for: None,
+                comparison_path: PathBuf::from(format!("retained/cm-{trial}/comparison.json")),
+            })
+            .collect::<Vec<_>>();
+        let (mut replacements, mut pending) =
+            initial_differential_schedule(vec![task], 10, &profiles, 0);
+
+        let skipped =
+            resume_differential_schedule(&mut pending, &mut replacements, &completed, 10, 0, 2);
+        let remaining = pending
+            .into_iter()
+            .map(|scheduled| (scheduled.profile_index, scheduled.trial))
+            .collect::<Vec<_>>();
+        let expected = (7..=10)
+            .map(|trial| (0, trial))
+            .chain((1..=10).map(|trial| (1, trial)))
+            .collect::<Vec<_>>();
+
+        assert_eq!(skipped, 6);
+        assert_eq!(remaining, expected);
+        assert_eq!(replacements[0].valid, 6);
+        assert_eq!(replacements[0].outstanding, 4);
+        assert_eq!(replacements[1].valid, 0);
+        assert_eq!(replacements[1].outstanding, 10);
+    }
+
+    #[test]
     fn resumed_invalid_pair_uses_fresh_bounded_replacement_lineage() {
         let task =
             Task::load(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tasks/write-greeting"))
