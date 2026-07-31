@@ -76,6 +76,97 @@ larger than the memory target runs alone, differential arms release capacity
 independently, image preparation overlaps across tasks, and draining stops new
 admission while joining work already admitted.
 
+### Execution topology
+
+The unit of scheduling is a task lane. Different task lanes run in parallel,
+up to the configured concurrency and measured host-memory limits. Coordinates
+inside one lane run sequentially in profile and trial order. For a high-effort
+`k=10` sweep whose profiles are code mode (CM) followed by code-mode-only
+(CMO), the shape is:
+
+```text
+one host evaluator
+│
+├── task A lane ── prepare/reuse task image once
+│   │
+│   ├── CM1  ──┬── Nanocodex VM ──┐
+│   │           └── stock Codex VM ├── atomic comparison.json
+│   ├── CM2  ──┬── Nanocodex VM ──┤
+│   │           └── stock Codex VM ┘
+│   ├── ... sequentially through CM10
+│   └── CMO1 ... CMO10 sequentially
+│
+├── task B lane ── same shape, running in parallel with task A
+├── task C lane ── same shape, running in parallel when admitted
+└── ...
+```
+
+The two arms of one coordinate run concurrently. Two coordinates for the same
+task never overlap, so a task has at most one Nanocodex VM and one stock-Codex
+VM live at once. This is a logical persistent lane, not a stateful persistent
+guest: every arm gets a fresh writable overlay so filesystem or process state
+cannot leak between benchmark trials.
+
+### Disk and cache lifecycle
+
+Prepared inputs are expensive and attempt mutations are disposable. Keep the
+VM cache on durable storage and give each sweep its own output directory:
+
+```text
+NVMe
+├── vm-cache/                         retained and shared across sweeps
+│   ├── guest runtime
+│   ├── content-addressed base images
+│   ├── prepared task images
+│   └── differential memory profiles
+│
+└── sweep-output/                     durable evidence for one exact manifest
+    ├── differential-sweep.json
+    ├── .differential-sweep.lock
+    └── <task/profile/trial/id>/
+        ├── progress.jsonl
+        ├── nanocodex/.../*.upper.ext4  live writable overlay only
+        ├── codex/.../*.upper.ext4      live writable overlay only
+        ├── trajectories and verifier evidence
+        └── comparison.json             atomic completion checkpoint
+```
+
+The immutable prepared image is reused; a writable `*.upper.ext4` contains only
+one arm's changes. Normal completion, cancellation, and drop remove that
+overlay. After a hard process or host failure, the next process acquires the
+exclusive sweep lock and removes overlays from reportless interrupted
+comparison directories before scheduling them again. Completed comparison
+directories, diagnostic evidence, and shared cache entries are not removed.
+
+### Exact resume behavior
+
+`comparison.json` is the durable coordinate boundary and is published
+atomically. Resume validates the sweep manifest, scans those checkpoints, and
+filters the original ordered queue:
+
+```text
+before interruption
+CM:  [1 ✓] [2 ✓] [3 ✓] [4 ✓] [5 ✓] [6 ✓] [7 interrupted] [8 pending] ... [10]
+CMO: [1 pending] ......................................................... [10]
+
+after restart
+skip: CM1 ... CM6
+run:  CM7 → CM8 → CM9 → CM10 → CMO1 → ... → CMO10
+```
+
+No VM checkpoint is restored. The interrupted coordinate starts in a fresh VM
+from the reused prepared image; previously published coordinates do no model,
+tool, VM, or verifier work again. A normal benchmark pass or failure is durable
+evidence and is not retried merely because its score is zero. A missing report
+is rerun at the same coordinate, a confirmed OOM retries that coordinate with
+more memory, and retained infrastructure or runner failures use the configured
+bounded replacement lineage.
+
+Resume requires the same output directory and exact manifest identity: tasks
+and their content digests, ordered profiles, trial count, model policy, and the
+pinned Nanocodex and stock-Codex executables. Use a new output directory for a
+different workload or binary build.
+
 ## CLI
 
 ```sh
