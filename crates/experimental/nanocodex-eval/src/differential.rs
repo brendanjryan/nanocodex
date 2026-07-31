@@ -3489,7 +3489,7 @@ fn resume_differential_schedule(
         for failed_trial in latest_by_trial
             .values()
             .filter(|summary| {
-                summary.infrastructure_failure
+                (summary.infrastructure_failure || summary.operational_error)
                     && !summary.oom_detected
                     && !linked_failures.contains(&summary.trial)
             })
@@ -3675,7 +3675,7 @@ impl DifferentialEvaluator {
 
     /// Runs `count` independent matched pairs for one task.
     ///
-    /// Configured infrastructure replacements are retained after the requested
+    /// Configured invalid-pair replacements are retained after the requested
     /// trial coordinates, so the returned collection can contain more than
     /// `count` reports.
     ///
@@ -3704,7 +3704,7 @@ impl DifferentialEvaluator {
 
     /// Runs one independent matched pair for every task.
     ///
-    /// Configured infrastructure replacements can add retained reports.
+    /// Configured invalid-pair replacements can add retained reports.
     ///
     /// Results preserve input order even when pairs complete out of order.
     ///
@@ -3795,12 +3795,15 @@ impl DifferentialEvaluator {
             }
             let mut pending_index = 0;
             while pending_index < pending.len() {
+                if active_tasks.len() >= self.inner.max_concurrency {
+                    break;
+                }
                 let Some(queued) = pending.get(pending_index) else {
                     return Err(DifferentialError::new(diff_error!(
                         "differential scheduler lost a queued coordinate"
                     )));
                 };
-                if !task_lane_available(&active_tasks, queued) {
+                if !task_lane_available(&active_tasks, queued, self.inner.max_concurrency) {
                     pending_index += 1;
                     continue;
                 }
@@ -3944,7 +3947,7 @@ impl DifferentialEvaluator {
                         "confirmed OOM persisted at the task-declared memory ceiling"
                     );
                 } else if let Ok(report) = &result
-                    && report.has_infrastructure_failure()
+                    && (report.has_infrastructure_failure() || report.has_operational_error())
                     && let Some(replacement_index) = replacement_index
                     && let Some(replacement) = replacements
                         .get_mut(replacement_index)
@@ -3957,7 +3960,7 @@ impl DifferentialEvaluator {
                         remaining_replacements = replacements
                             .get(replacement_index)
                             .map_or(0, |state| state.remaining),
-                        "scheduled a fresh pair to replace retained infrastructure failure"
+                        "scheduled a fresh pair to replace retained invalid comparison"
                     );
                     pending.push_front(replacement);
                 }
@@ -4009,7 +4012,7 @@ impl DifferentialEvaluator {
 
     /// Runs `count` independent matched pairs for every task.
     ///
-    /// Configured infrastructure replacements are retained after each task's
+    /// Configured invalid-pair replacements are retained after each task's
     /// requested trial coordinates, so the returned collection can contain
     /// more than `tasks.len() * count` reports.
     ///
@@ -4068,7 +4071,7 @@ impl DifferentialEvaluator {
         self.inner.max_memory_mb
     }
 
-    /// Returns the per-task budget for replacing infrastructure-broken pairs.
+    /// Returns the per-task budget for replacing invalid pairs.
     #[must_use]
     pub fn max_infrastructure_replacements(&self) -> usize {
         self.inner.max_infrastructure_replacements
@@ -4209,8 +4212,12 @@ async fn run_scheduled_comparison(
     (scheduled, result)
 }
 
-fn task_lane_available(active_tasks: &BTreeSet<usize>, scheduled: &ScheduledComparison) -> bool {
-    !active_tasks.contains(&scheduled.task_index)
+fn task_lane_available(
+    active_tasks: &BTreeSet<usize>,
+    scheduled: &ScheduledComparison,
+    max_active_tasks: usize,
+) -> bool {
+    active_tasks.len() < max_active_tasks && !active_tasks.contains(&scheduled.task_index)
 }
 
 impl DifferentialComparison {
@@ -4529,12 +4536,12 @@ impl DifferentialEvaluatorBuilder {
         self
     }
 
-    /// Sets active-arm capacity in matched-pair equivalents.
+    /// Sets the active task-lane limit and arm capacity in matched-pair equivalents.
     ///
-    /// A pair initially occupies two slots. Each completed arm returns one, so
-    /// two independently completed arms can admit another pair while their
-    /// former counterparts remain live. The default is one pair equivalent.
-    /// [`Self::prepare`] rejects zero.
+    /// At most this many distinct tasks may have a comparison in flight. A pair
+    /// initially occupies two arm slots; each completed arm returns one slot and
+    /// its measured-memory charge. The default is one task lane and one pair
+    /// equivalent. [`Self::prepare`] rejects zero.
     #[must_use]
     pub const fn max_concurrency(mut self, max_concurrency: usize) -> Self {
         self.max_concurrency = max_concurrency;
@@ -4566,11 +4573,12 @@ impl DifferentialEvaluatorBuilder {
         self
     }
 
-    /// Replaces retained pairs whose semantic outcome is infrastructure error.
+    /// Replaces retained pairs that are invalid for comparison.
     ///
-    /// The budget applies independently to each task. Replacement pairs use
-    /// fresh trial coordinates after the requested trials and are returned
-    /// alongside the retained infrastructure evidence. The default is zero.
+    /// Infrastructure failures and operationally invalid comparisons consume
+    /// the same bounded per-task budget. Replacement pairs use fresh trial
+    /// coordinates after the requested trials and remain linked to the retained
+    /// invalid evidence. The default is zero.
     #[must_use]
     pub const fn max_infrastructure_replacements(
         mut self,
@@ -8366,7 +8374,7 @@ mod tests {
     }
 
     #[test]
-    fn differential_scheduler_keeps_one_active_pair_per_task() {
+    fn differential_scheduler_caps_task_lanes_and_keeps_one_pair_per_task() {
         let task =
             Task::load(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tasks/write-greeting"))
                 .unwrap();
@@ -8387,12 +8395,34 @@ mod tests {
             queued_at: chrono::Utc::now(),
         };
         let mut active_tasks = std::collections::BTreeSet::new();
+        let max_active_tasks = 1;
 
-        assert!(task_lane_available(&active_tasks, &scheduled));
+        assert!(task_lane_available(
+            &active_tasks,
+            &scheduled,
+            max_active_tasks
+        ));
         assert!(active_tasks.insert(scheduled.task_index));
-        assert!(!task_lane_available(&active_tasks, &scheduled));
+        assert!(!task_lane_available(
+            &active_tasks,
+            &scheduled,
+            max_active_tasks
+        ));
+
+        let mut other_task = scheduled.clone();
+        other_task.task_index += 1;
+        assert!(!task_lane_available(
+            &active_tasks,
+            &other_task,
+            max_active_tasks
+        ));
+
         assert!(active_tasks.remove(&scheduled.task_index));
-        assert!(task_lane_available(&active_tasks, &scheduled));
+        assert!(task_lane_available(
+            &active_tasks,
+            &other_task,
+            max_active_tasks
+        ));
     }
 
     #[test]
@@ -8531,7 +8561,7 @@ mod tests {
     }
 
     #[test]
-    fn resumed_infrastructure_failure_uses_fresh_bounded_replacement_lineage() {
+    fn resumed_invalid_pair_uses_fresh_bounded_replacement_lineage() {
         let task =
             Task::load(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tasks/write-greeting"))
                 .unwrap();
@@ -8575,6 +8605,30 @@ mod tests {
         assert_eq!(replacement.trial, 2);
         assert_eq!(replacement.infrastructure_replacement_for, Some(1));
         assert_eq!(replacements[0].remaining, 1);
+
+        let mut operational_failure = failed.clone();
+        operational_failure.infrastructure_failure = false;
+        operational_failure.operational_error = true;
+        operational_failure.comparison_path =
+            Path::new("retained/operational/comparison.json").to_path_buf();
+        let (mut operational_replacements, mut operational_pending) =
+            initial_differential_schedule(vec![task.clone()], 1, &[profile], 2);
+        resume_differential_schedule(
+            &mut operational_pending,
+            &mut operational_replacements,
+            std::slice::from_ref(&operational_failure),
+            1,
+            2,
+            1,
+        );
+        assert_eq!(operational_pending.len(), 1);
+        let operational_replacement = operational_pending.pop_front().unwrap();
+        assert_eq!(operational_replacement.trial, 2);
+        assert_eq!(
+            operational_replacement.infrastructure_replacement_for,
+            Some(1)
+        );
+        assert_eq!(operational_replacements[0].remaining, 1);
 
         let mut completed_replacement = failed.clone();
         completed_replacement.trial = 2;
