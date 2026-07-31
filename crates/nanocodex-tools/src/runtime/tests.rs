@@ -776,8 +776,8 @@ async fn code_mode_can_search_and_call_a_deferred_tool_in_one_cell() {
     assert!(
         model_specs_value[0]["description"]
             .as_str()
-            .is_some_and(|description| description.contains("Shared MCP Types:")),
-        "deferred MCP results need their stable shared type preamble before discovery"
+            .is_some_and(|description| !description.contains("Shared MCP Types:")),
+        "ordinary deferred providers must not opt into MCP-specific guidance"
     );
     let execution = runtime
         .execute_code(

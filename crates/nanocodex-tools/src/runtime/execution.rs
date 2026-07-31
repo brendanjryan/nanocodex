@@ -7,6 +7,7 @@ use super::*;
 pub struct ToolRuntime {
     pub(super) registry: Arc<ToolRegistry>,
     tool_mode: ToolMode,
+    deferred_tools_guidance_enabled: bool,
     code_mode: code_mode::CodeModeRuntime,
     sessions: Arc<ShellSessions>,
     current_turn: Arc<AtomicU64>,
@@ -110,6 +111,7 @@ impl ToolRuntime {
         Self {
             registry: Arc::new(ToolRegistry::from_ordered(handlers)),
             tool_mode: ToolMode::default(),
+            deferred_tools_guidance_enabled: false,
             code_mode: code_mode::CodeModeRuntime::new_with_turn(
                 code_mode_workspace,
                 Arc::clone(&current_turn),
@@ -130,8 +132,10 @@ impl ToolRuntime {
     pub fn with_tools(mut self, tools: &Tools) -> Self {
         tools.start_providers();
         self.tool_mode = tools.tool_mode();
+        self.deferred_tools_guidance_enabled = tools.deferred_tools_guidance_enabled;
         let registry = Arc::make_mut(&mut self.registry);
         registry.extend(tools.registered.iter().cloned());
+        registry.extend(tools.provider_direct.iter().cloned());
         registry.providers.extend(tools.providers.iter().cloned());
         if let Some(working_directory) = &tools.working_directory {
             self.working_directory = Arc::clone(working_directory);
@@ -193,16 +197,10 @@ impl ToolRuntime {
             crate::code_mode_order::sort_direct_definitions(&mut direct);
         }
         crate::code_mode_order::sort_definitions(&mut nested);
-        let has_deferred_search = !self.registry.providers.is_empty()
-            && self
-                .registry
-                .definitions()
-                .iter()
-                .any(|definition| definition.name() == "tool_search");
         let mut native = vec![
             code_mode::exec_spec(
                 &nested,
-                has_deferred_search,
+                self.deferred_tools_guidance_enabled,
                 self.tool_mode == ToolMode::CodeModeOnly,
             ),
             code_mode::wait_spec(),

@@ -518,7 +518,10 @@ async fn mcp_tool_search_exposes_and_dispatches_a_native_namespace() -> Result<(
         )
         .build()?;
     let workspace = temporary_workspace("mcp-native-tool-search")?;
-    let tools = Tools::builder().provider(mcp).build()?;
+    let tools = Tools::builder()
+        .tool_mode(nanocodex_tools::ToolMode::CodeMode)
+        .provider(mcp)
+        .build()?;
     let openai = OpenAi::builder("test-key")
         .websocket_url(&endpoint)
         .build()?;
