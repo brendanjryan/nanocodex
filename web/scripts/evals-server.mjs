@@ -32,6 +32,9 @@ function parseArguments(argv) {
   ]) {
     if (!Number.isSafeInteger(value) || value < 1) throw new Error(`--${name} must be positive`);
   }
+  if (!["127.0.0.1", "::1", "localhost"].includes(options.host)) {
+    throw new Error("the live eval server only binds to a loopback address");
+  }
   return options;
 }
 
@@ -89,7 +92,6 @@ async function serveStatic(staticRoot, pathname, response) {
 }
 
 const jsonHeaders = {
-  "access-control-allow-origin": "*",
   "cache-control": "no-store",
   "content-type": "application/json; charset=utf-8",
 };
@@ -126,14 +128,6 @@ async function main() {
 
   const server = http.createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
-    if (request.method === "OPTIONS") {
-      response.writeHead(204, {
-        "access-control-allow-origin": "*",
-        "access-control-allow-methods": "GET, OPTIONS",
-      });
-      response.end();
-      return;
-    }
     if (request.method === "GET" && url.pathname === "/api/evals") {
       response.writeHead(200, jsonHeaders);
       response.end(JSON.stringify(snapshot));
@@ -141,7 +135,6 @@ async function main() {
     }
     if (request.method === "GET" && url.pathname === "/api/evals/events") {
       response.writeHead(200, {
-        "access-control-allow-origin": "*",
         "cache-control": "no-cache, no-transform",
         connection: "keep-alive",
         "content-type": "text/event-stream; charset=utf-8",

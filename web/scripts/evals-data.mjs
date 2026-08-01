@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { redactPublicText } from "./public-redaction.mjs";
 
 const MANIFEST = "differential-sweep.json";
 const REPORT = "comparison.json";
@@ -318,7 +319,12 @@ function completedArmState(arm) {
 function boundedString(value, maxChars = MAX_MESSAGE_CHARS) {
   const content = text(value);
   if (!content) return null;
-  return content.length > maxChars ? `${content.slice(0, maxChars)}\n… truncated` : content;
+  const bounded = content.length > maxChars ? `${content.slice(0, maxChars)}\n… truncated` : content;
+  return redactPublicText(bounded);
+}
+
+function sanitizeEvidence(evidence) {
+  return evidence ? { ...evidence, text: redactPublicText(evidence.text) } : null;
 }
 
 async function readBoundedFile(file, maxBytes) {
@@ -374,10 +380,21 @@ async function detailArm(rawArm, reportDirectory) {
   const verifier = asObject(attempt.verifier);
   const artifacts = asObject(attempt.artifacts);
   const output = text(artifacts.verifier_output);
-  const stdout = await readKnownFile(reportDirectory, output, MAX_VERIFIER_BYTES);
+  const stdout = sanitizeEvidence(
+    await readKnownFile(reportDirectory, output, MAX_VERIFIER_BYTES),
+  );
   const stderr = output
-    ? await readKnownFile(reportDirectory, path.join(path.dirname(output), "test-stderr.txt"), MAX_VERIFIER_BYTES)
+    ? sanitizeEvidence(
+        await readKnownFile(
+          reportDirectory,
+          path.join(path.dirname(output), "test-stderr.txt"),
+          MAX_VERIFIER_BYTES,
+        ),
+      )
     : null;
+  const memory = asObject(arm.memory);
+  const guestPeakUsedMib = number(memory.guest_peak_used_mib);
+  const guestTotalMib = number(memory.guest_total_mib);
   return {
     status: text(summary.status) ?? text(attempt.status) ?? "unknown",
     outcome: text(summary.outcome) ?? text(attempt.outcome) ?? "unknown",
@@ -386,10 +403,11 @@ async function detailArm(rawArm, reportDirectory) {
     toolCalls: number(summary.tool_calls),
     usage: detailUsage(summary),
     memory: {
-      hostPeakRssMib: number(asObject(arm.memory).host_peak_rss_mib),
-      guestPeakUsedMib: number(asObject(arm.memory).guest_peak_used_mib),
-      guestTotalMib: number(asObject(arm.memory).guest_total_mib),
-      oomDetected: asObject(arm.memory).oom_detected === true,
+      guestUsedPercent:
+        guestPeakUsedMib !== null && guestTotalMib
+          ? (guestPeakUsedMib / guestTotalMib) * 100
+          : null,
+      oomDetected: memory.oom_detected === true,
     },
     exception: Object.keys(exception).length
       ? {
@@ -666,7 +684,6 @@ export class LiveEvalStore {
     const raw = JSON.parse(await fs.readFile(selected.reportPath, "utf8"));
     const task = asObject(raw.task);
     const policy = asObject(raw.policy);
-    const schedule = asObject(raw.schedule);
     const related = [...this.reportCache.values()].filter(
       (report) => report.taskName === selected.taskName && report.profile === selected.profile,
     );
@@ -687,7 +704,6 @@ export class LiveEvalStore {
       .map((report) => ({
         trial: report.trial,
         replacementFor: report.replacementFor,
-        memoryAttempt: report.memoryAttempt,
         classification: report.classification,
         nanocodexOutcome: report.nanocodex.outcome,
         codexOutcome: report.codex.outcome,
@@ -696,9 +712,8 @@ export class LiveEvalStore {
       }));
     const reportDirectory = path.dirname(selected.reportPath);
     const taskRoot = text(task.root);
-    const [instruction, taskToml, nanocodex, codex] = await Promise.all([
+    const [instruction, nanocodex, codex] = await Promise.all([
       readKnownFile(taskRoot, taskRoot ? path.join(taskRoot, "instruction.md") : null, MAX_INSTRUCTION_BYTES),
-      readKnownFile(taskRoot, taskRoot ? path.join(taskRoot, "task.toml") : null, MAX_INSTRUCTION_BYTES),
       detailArm(raw.nanocodex, reportDirectory),
       detailArm(raw.codex, reportDirectory),
     ]);
@@ -708,8 +723,7 @@ export class LiveEvalStore {
       task: {
         name: String(task.name),
         contentDigest: String(task.content_digest),
-        instruction,
-        taskToml,
+        instruction: sanitizeEvidence(instruction),
       },
       requestedTrial,
       actualTrial: Number(raw.trial),
@@ -721,15 +735,6 @@ export class LiveEvalStore {
       classification: text(raw.classification) ?? "incomplete",
       finishedAt: text(raw.finished_at),
       durationMs: number(raw.duration_ms),
-      schedule: {
-        queueDurationMs: number(schedule.queue_duration_ms),
-        configuredGuestMemoryMb: number(schedule.configured_guest_memory_mb),
-        admittedPairMemoryMb: number(schedule.admitted_pair_memory_mb),
-        memoryAttempt: number(schedule.memory_attempt),
-        maxConcurrency: number(schedule.max_concurrency),
-        maxMemoryMb: number(schedule.max_memory_mb),
-        replacementFor: number(schedule.infrastructure_replacement_for),
-      },
       history,
       nanocodex,
       codex,
@@ -826,6 +831,11 @@ export class LiveEvalStore {
     }
 
     this.sequence += 1;
+    const memoryUsedPercent = memoryAvailablePercent === null ? null : 100 - memoryAvailablePercent;
+    const swapUsedPercent = host.swapTotalBytes
+      ? (host.swapUsedBytes / host.swapTotalBytes) * 100
+      : null;
+    const diskUsedPercent = diskAvailablePercent === null ? null : 100 - diskAvailablePercent;
     return {
       schemaVersion: 1,
       sequence: this.sequence,
@@ -837,7 +847,13 @@ export class LiveEvalStore {
         evidenceAgeMs,
         completions5m: matrix.reports5m,
         infrastructure15m: matrix.infrastructure15m,
-        host,
+        host: {
+          cpuPercent: host.cpuPercent,
+          loadPercent: host.logicalCpus ? (host.load1 / host.logicalCpus) * 100 : null,
+          memoryUsedPercent,
+          swapUsedPercent,
+          diskUsedPercent,
+        },
       },
       summary: matrix.counters,
       rows: matrix.rows,

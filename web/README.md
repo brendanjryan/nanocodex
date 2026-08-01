@@ -65,8 +65,8 @@ directories:
 ```bash
 npm run evals:server -- \
   --static dist-evals \
-  /path/to/eval-data/runs/wave-a/output/sweep \
-  /path/to/eval-data/runs/wave-b/output/sweep
+  /path/to/wave-a/output/sweep \
+  /path/to/wave-b/output/sweep
 ```
 
 Build the standalone bundle first with `npm run evals:build`; `--static` serves
@@ -76,14 +76,20 @@ run the complete website normally. Both proxy `/api/evals` to
 The browser receives an initial snapshot and subsequent updates over
 server-sent events, with automatic reconnect after an interruption.
 
-The server reads durable manifests, compact comparison reports, and the latest
+The server is deliberately loopback-only and is not routed by the production
+Cloudflare Worker; deployed `/api/evals*` requests return 404 unless an operator
+explicitly runs this separate process and supplies a same-origin proxy. It reads
+durable manifests, compact comparison reports, and the latest
 progress heartbeat. It folds infrastructure replacement chains back into their
 original trial coordinate, ignores cleaned reportless restart tombstones, and
 reports host CPU, memory, swap, and filesystem capacity. Clicking a completed
 coordinate loads its task instruction, structured report, final agent messages,
 and bounded canonical verifier stdout/stderr through an opaque case ID. The
 server does not provide arbitrary file or workspace access and does not serve
-raw prompts, reasoning, or tool transcripts. Completed reports are cached in
+raw prompts, reasoning, or tool transcripts. Host health is serialized only as
+normalized utilization percentages; exact CPU count, memory, swap, disk size,
+scheduler limits, host paths, network addresses, tailnet names, and credential
+shapes are excluded or redacted. Completed reports are cached in
 memory; only live progress files are reread, so watching the dashboard does not
 interfere with VM disk cleanup or shared image/runtime caches.
 

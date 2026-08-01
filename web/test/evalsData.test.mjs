@@ -67,19 +67,31 @@ test("discovers split sweeps and folds replacement evidence into stable cells", 
 
   const taskRoot = path.join(temporary, "task-source");
   await fs.mkdir(taskRoot);
-  await fs.writeFile(path.join(taskRoot, "instruction.md"), "Repair the retained fixture.\n");
-  await fs.writeFile(path.join(taskRoot, "task.toml"), "version = \"1\"\n");
+  await fs.writeFile(
+    path.join(taskRoot, "instruction.md"),
+    "Repair the retained fixture on dev-example.tailtest.ts.net from /home/example/task.\n",
+  );
   const firstDirectory = "first__high__nanocodex_code_mode__codex_code_mode__001__valid";
   const verifierDirectory = path.join(first.root, firstDirectory, "nanocodex", "verifier");
   await fs.mkdir(verifierDirectory, { recursive: true });
   const verifierOutput = path.join(verifierDirectory, "test-stdout.txt");
-  await fs.writeFile(verifierOutput, "fixture verifier output\n");
+  await fs.writeFile(
+    verifierOutput,
+    "fixture verifier output from /home/example/build via 192.0.2.10:8080\n",
+  );
   const firstReport = report(first.taskName, 1);
   firstReport.task.root = taskRoot;
-  firstReport.nanocodex.outcome.attempt.agent = { final_message: "fixture final message" };
+  firstReport.nanocodex.outcome.attempt.agent = {
+    final_message: "fixture final message with Bearer very-secret-token",
+  };
   firstReport.nanocodex.outcome.attempt.artifacts = { verifier_output: verifierOutput };
   firstReport.codex.outcome.attempt.artifacts = {
     verifier_output: path.join(taskRoot, "instruction.md"),
+  };
+  firstReport.codex.outcome.attempt.exception = {
+    kind: "agent",
+    outcome: "infrastructure_error",
+    message: "connect 198.51.100.20:9090 through /mnt/eval-private/socket",
   };
   await writeAttempt(
     first.root,
@@ -181,13 +193,42 @@ test("discovers split sweeps and folds replacement evidence into stable cells", 
   );
 
   const firstDetail = await store.caseDetail(snapshot.rows[0].cells[0].detailId);
-  assert.equal(firstDetail.task.instruction.text, "Repair the retained fixture.\n");
-  assert.equal(firstDetail.nanocodex.verifier.stdout.text, "fixture verifier output\n");
-  assert.equal(firstDetail.nanocodex.finalMessage, "fixture final message");
+  assert.equal(
+    firstDetail.task.instruction.text,
+    "Repair the retained fixture on [tailnet-host] from [host-path]\n",
+  );
+  assert.equal(
+    firstDetail.nanocodex.verifier.stdout.text,
+    "fixture verifier output from [host-path] via [network-address]\n",
+  );
+  assert.equal(firstDetail.nanocodex.finalMessage, "fixture final message with Bearer [redacted]");
+  assert.equal(
+    firstDetail.codex.exception.message,
+    "connect [network-address] through [host-path]",
+  );
   assert.equal(firstDetail.codex.verifier.stdout, null);
+  assert.doesNotMatch(
+    JSON.stringify(firstDetail),
+    /dev-example|tailtest|home\/example|mnt\/eval-private|192\.0\.2\.10|198\.51\.100\.20|very-secret-token/,
+  );
   const replacementDetail = await store.caseDetail(snapshot.rows[1].cells[0].detailId);
   assert.equal(replacementDetail.requestedTrial, 1);
   assert.equal(replacementDetail.actualTrial, 3);
   assert.deepEqual(replacementDetail.history.map((attempt) => attempt.trial), [1, 3]);
+  assert.doesNotMatch(
+    JSON.stringify(firstDetail),
+    /taskToml|hostPeakRssMib|guestPeakUsedMib|guestTotalMib|memoryAttempt/,
+  );
   assert.equal(await store.caseDetail("000000000000000000000000"), null);
+  assert.deepEqual(Object.keys(snapshot.health.host).sort(), [
+    "cpuPercent",
+    "diskUsedPercent",
+    "loadPercent",
+    "memoryUsedPercent",
+    "swapUsedPercent",
+  ]);
+  assert.doesNotMatch(
+    JSON.stringify(snapshot.health.host),
+    /logicalCpus|totalBytes|availableBytes|swapTotalBytes|diskTotalBytes|load1/,
+  );
 });

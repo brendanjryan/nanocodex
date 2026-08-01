@@ -59,9 +59,7 @@ type CaseArm = {
     totalTokens: number;
   };
   memory: {
-    hostPeakRssMib: number | null;
-    guestPeakUsedMib: number | null;
-    guestTotalMib: number | null;
+    guestUsedPercent: number | null;
     oomDetected: boolean;
   };
   exception: {
@@ -86,7 +84,6 @@ type CaseDetail = {
     name: string;
     contentDigest: string;
     instruction: EvidenceText;
-    taskToml: EvidenceText;
   };
   requestedTrial: number;
   actualTrial: number;
@@ -95,19 +92,9 @@ type CaseDetail = {
   classification: string;
   finishedAt: string | null;
   durationMs: number | null;
-  schedule: {
-    queueDurationMs: number | null;
-    configuredGuestMemoryMb: number | null;
-    admittedPairMemoryMb: number | null;
-    memoryAttempt: number | null;
-    maxConcurrency: number | null;
-    maxMemoryMb: number | null;
-    replacementFor: number | null;
-  };
   history: Array<{
     trial: number;
     replacementFor: number | null;
-    memoryAttempt: number;
     classification: string;
     nanocodexOutcome: string;
     codexOutcome: string;
@@ -142,15 +129,11 @@ export type LiveEvalSnapshot = {
     completions5m: number;
     infrastructure15m: number;
     host: {
-      logicalCpus: number;
       cpuPercent: number | null;
-      load1: number;
-      totalBytes: number;
-      availableBytes: number;
-      swapTotalBytes: number;
-      swapUsedBytes: number;
-      diskTotalBytes: number | null;
-      diskAvailableBytes: number | null;
+      loadPercent: number | null;
+      memoryUsedPercent: number | null;
+      swapUsedPercent: number | null;
+      diskUsedPercent: number | null;
     };
   };
   summary: {
@@ -246,16 +229,12 @@ function formatAge(milliseconds: number | null) {
   return `${Math.floor(milliseconds / 60_000)}m ago`;
 }
 
-function formatBytes(bytes: number | null) {
-  if (bytes === null) return "—";
-  if (bytes >= 1024 ** 4) return `${(bytes / 1024 ** 4).toFixed(1)} TiB`;
-  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
-  return `${(bytes / 1024 ** 2).toFixed(0)} MiB`;
+function formatPercent(value: number | null) {
+  return value === null ? "—" : `${Math.round(value)}%`;
 }
 
-function percent(part: number | null, total: number | null) {
-  if (part === null || total === null || total === 0) return "—";
-  return `${Math.round((part / total) * 100)}%`;
+function availablePercent(used: number | null) {
+  return used === null ? "unknown" : `${Math.max(0, Math.round(100 - used))}% headroom`;
 }
 
 function cellTitle(row: LiveRow, cell: LiveCell) {
@@ -327,7 +306,7 @@ function CaseArmPanel({ label, arm }: { label: "Nanocodex" | "Codex"; arm: CaseA
         <div><dt>Tool calls</dt><dd>{formatInteger(arm.toolCalls)}</dd></div>
         <div><dt>Total tokens</dt><dd>{formatInteger(arm.usage.totalTokens)}</dd></div>
         <div><dt>Cached input</dt><dd>{formatInteger(arm.usage.cachedInputTokens)}</dd></div>
-        <div><dt>Guest peak</dt><dd>{arm.memory.guestPeakUsedMib === null ? "—" : `${arm.memory.guestPeakUsedMib} MiB`}</dd></div>
+        <div><dt>Guest memory</dt><dd>{formatPercent(arm.memory.guestUsedPercent)}</dd></div>
         <div><dt>Verifier</dt><dd>{arm.verifier.exitCode === null ? "—" : `exit ${arm.verifier.exitCode}`}</dd></div>
         <div><dt>Reward</dt><dd>{formatRewards(arm.verifier.rewards)}</dd></div>
       </dl>
@@ -433,7 +412,7 @@ function CaseInspector({ row, cell, onClose }: { row: LiveRow; cell: LiveCell; o
               <p className="rail-label">Attempt and replacement history</p>
               <ol>
                 {detail.history.map((attempt, index) => (
-                  <li key={`${attempt.trial}-${attempt.memoryAttempt}-${index}`}>
+                  <li key={`${attempt.trial}-${index}`}>
                     <strong>trial {attempt.trial}</strong>
                     <span>{attempt.classification.replaceAll("_", " ")}</span>
                     <span>N {attempt.nanocodexOutcome.replaceAll("_", " ")}</span>
@@ -444,7 +423,6 @@ function CaseInspector({ row, cell, onClose }: { row: LiveRow; cell: LiveCell; o
               </ol>
             </section>
           ) : null}
-          <EvidenceBlock title="Task configuration" evidence={detail.task.taskToml} />
         </>
       ) : null}
     </article>
@@ -487,11 +465,6 @@ export function LiveEvals({ connection }: { connection: LiveEvalConnection }) {
     : 0;
   const trialCount = Math.max(0, ...snapshot.rows.map((row) => row.cells.length));
   const host = snapshot.health.host;
-  const memoryUsed = host.totalBytes - host.availableBytes;
-  const diskUsed =
-    host.diskTotalBytes !== null && host.diskAvailableBytes !== null
-      ? host.diskTotalBytes - host.diskAvailableBytes
-      : null;
 
   return (
     <div className="live-evals">
@@ -530,26 +503,26 @@ export function LiveEvals({ connection }: { connection: LiveEvalConnection }) {
         <div>
           <Cpu aria-hidden="true" />
           <span>Host CPU</span>
-          <strong>{host.cpuPercent === null ? "warming" : `${Math.round(host.cpuPercent)}%`}</strong>
-          <small>load {host.load1.toFixed(1)} / {host.logicalCpus}</small>
+          <strong>{host.cpuPercent === null ? "warming" : formatPercent(host.cpuPercent)}</strong>
+          <small>normalized load {formatPercent(host.loadPercent)}</small>
         </div>
         <div>
           <MemoryStick aria-hidden="true" />
           <span>Memory</span>
-          <strong>{percent(memoryUsed, host.totalBytes)}</strong>
-          <small>{formatBytes(host.availableBytes)} available</small>
+          <strong>{formatPercent(host.memoryUsedPercent)}</strong>
+          <small>{availablePercent(host.memoryUsedPercent)}</small>
         </div>
         <div>
           <Server aria-hidden="true" />
           <span>Swap</span>
-          <strong>{percent(host.swapUsedBytes, host.swapTotalBytes)}</strong>
-          <small>{formatBytes(host.swapUsedBytes)} used</small>
+          <strong>{formatPercent(host.swapUsedPercent)}</strong>
+          <small>utilization</small>
         </div>
         <div>
           <HardDrive aria-hidden="true" />
           <span>Eval disk</span>
-          <strong>{percent(diskUsed, host.diskTotalBytes)}</strong>
-          <small>{formatBytes(host.diskAvailableBytes)} available</small>
+          <strong>{formatPercent(host.diskUsedPercent)}</strong>
+          <small>{availablePercent(host.diskUsedPercent)}</small>
         </div>
       </section>
 
