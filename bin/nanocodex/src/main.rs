@@ -1,5 +1,6 @@
 mod auth;
 mod browser;
+mod computer;
 mod config;
 #[cfg(feature = "tempo")]
 mod credits;
@@ -269,6 +270,28 @@ mod tests {
             panic!("run command was not parsed");
         };
         assert!(run.agent.browser_enabled());
+    }
+
+    #[test]
+    fn computer_tool_and_preview_are_opt_in() {
+        let baseline = Cli::try_parse_from(["nanocodex"]).unwrap();
+        assert!(!baseline.agent.computer_enabled());
+
+        let tui = Cli::try_parse_from(["nanocodex", "--computer"]).unwrap();
+        assert!(tui.agent.computer_enabled());
+
+        let headless = Cli::try_parse_from([
+            "nanocodex",
+            "run",
+            "inspect TextEdit",
+            "--computer",
+            "--computer-preview=false",
+        ])
+        .unwrap();
+        let Some(Command::Run(headless)) = headless.command else {
+            panic!("run command was not parsed");
+        };
+        assert!(headless.agent.computer_enabled());
     }
 
     #[test]
