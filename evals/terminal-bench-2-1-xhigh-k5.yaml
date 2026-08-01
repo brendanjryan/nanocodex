@@ -1,4 +1,4 @@
-# Full Terminal-Bench 2.1 release-6 evaluation for the dedicated-eval-host runner.
+# Full Terminal-Bench 2.1 release-6 evaluation for a dedicated runner.
 jobs_dir: .nanocodex/harbor/jobs
 
 agents:

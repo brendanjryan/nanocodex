@@ -173,7 +173,7 @@ agent-quality evidence.
 
 #### 4. Host-saturating execution
 
-The primary throughput target is `the dedicated eval host`. Turbo evaluation
+The primary throughput target is a dedicated high-capacity eval host. Turbo evaluation
 must keep the host busy across many Terminal-Bench tasks, efforts,
 implementations, modes, and repetitions without multiplying idle VM memory by
 every matrix coordinate. VM isolation is invariant in both low-contention and
@@ -249,7 +249,7 @@ Part 3 is complete when:
   evidence;
 - the task-worker isolation contract has an executable regression gate; and
 - a representative Turbo run demonstrates bounded, host-saturating execution
-  on `dedicated-eval-host`.
+  on the dedicated eval host.
 
 Current status (2026-07-29): PR #58 is merged. Draft PR #61 now integrates the
 owned evaluator, Harbor-compatible presentation, complete `nanocodex eval`
@@ -344,7 +344,7 @@ demonstrated that pair-lifetime charging stranded capacity during long
 unpaired tails; the per-arm release closes that gap without weakening paired
 starts or VM isolation. The pinned remote release and a deterministic
 three-task backfill smoke validate the new admission behavior on
-`dedicated-eval-host`. A production k=5 cohort then admitted a waiting pair within
+the dedicated eval host. A production k=5 cohort then admitted a waiting pair within
 124 microseconds of two completed arms returning enough pooled memory while
 their original comparisons remained live. The lower-overhead task-worker
 allocation described above is not implemented, so no final reduced-VM-overhead
@@ -500,7 +500,7 @@ resolver, and egress inputs remain independently keyed. A focused regression
 proves that the default identity changes with executable bytes, the explicit
 identity survives unrelated bytes, and an explicit version bump invalidates
 it. Complete VM and eval tests and doc tests pass, and the exact release is
-staged on `dedicated-eval-host`. This removes revision-wide cold-cache churn after
+staged on the dedicated eval host. This removes revision-wide cold-cache churn after
 one intentional namespace transition; lazy scheduling now also removes the
 generic cold batch barrier.
 
@@ -534,7 +534,7 @@ operator to replace a zero-attempt sweep after transient DNS loss.
 4. [x] Strengthen the live differ wherever that evidence exposes an ambiguous
    or late diagnosis.
 5. [x] Run the first-sample Terminal-Bench 2.1 `code_mode_only` differential
-   baseline on `dedicated-eval-host` and maintain the complete on-disk task log.
+   baseline on the dedicated eval host and maintain the complete on-disk task log.
 6. [ ] Make first-turn context equivalent, repeat score/cost outliers, and turn
    stable stock-Codex advantages into focused Nanocodex improvements.
 7. [ ] Implement and gate task-worker tenant isolation and the memory-weighted
