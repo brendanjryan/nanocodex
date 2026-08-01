@@ -3,6 +3,7 @@ import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { redactPublicText } from "./public-redaction.mjs";
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const repositoryPath = resolve(
@@ -46,10 +47,9 @@ function safeSegment(value) {
 }
 
 function redact(value) {
-  return value
+  return redactPublicText(value)
     .replace(/(api[_-]?key|token|password|secret)\s*[=:]\s*[^\s]+/gi, "$1=[redacted]")
-    .replace(/bearer\s+[^\s]+/gi, "Bearer [redacted]")
-    .replace(/-----BEGIN [^-]+ PRIVATE KEY-----[\s\S]*/gi, "[private key redacted]");
+    .replace(/bearer\s+[^\s]+/gi, "Bearer [redacted]");
 }
 
 function commandSummary(tool, argumentsValue) {
