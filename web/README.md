@@ -79,10 +79,13 @@ server-sent events, with automatic reconnect after an interruption.
 The server reads durable manifests, compact comparison reports, and the latest
 progress heartbeat. It folds infrastructure replacement chains back into their
 original trial coordinate, ignores cleaned reportless restart tombstones, and
-reports host CPU, memory, swap, and filesystem capacity. It does not serve raw
-prompts, reasoning, tool output, workspaces, or secrets. Completed reports are
-cached in memory; only live progress files are reread, so watching the dashboard
-does not interfere with VM disk cleanup or shared image/runtime caches.
+reports host CPU, memory, swap, and filesystem capacity. Clicking a completed
+coordinate loads its task instruction, structured report, final agent messages,
+and bounded canonical verifier stdout/stderr through an opaque case ID. The
+server does not provide arbitrary file or workspace access and does not serve
+raw prompts, reasoning, or tool transcripts. Completed reports are cached in
+memory; only live progress files are reread, so watching the dashboard does not
+interfere with VM disk cleanup or shared image/runtime caches.
 
 For tailnet-only access from the eval host, keep both processes bound to
 loopback and proxy the Vite port with Tailscale Serve. Inspect the host's

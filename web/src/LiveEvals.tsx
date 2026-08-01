@@ -13,7 +13,7 @@ import {
   Server,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 type HealthStatus = "healthy" | "degraded" | "stalled";
 type CellState = "queued" | "running" | "retrying" | "completed" | "stale";
@@ -40,6 +40,82 @@ type LiveCell = {
   updatedAt: string | null;
   durationMs: number | null;
   message: string | null;
+  detailId: string | null;
+};
+
+type EvidenceText = { text: string; truncated: boolean } | null;
+
+type CaseArm = {
+  status: string;
+  outcome: string;
+  model: string | null;
+  durationMs: number | null;
+  toolCalls: number | null;
+  usage: {
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    reasoningOutputTokens: number;
+    totalTokens: number;
+  };
+  memory: {
+    hostPeakRssMib: number | null;
+    guestPeakUsedMib: number | null;
+    guestTotalMib: number | null;
+    oomDetected: boolean;
+  };
+  exception: {
+    kind: string | null;
+    outcome: string | null;
+    message: string | null;
+    occurredAt: string | null;
+  } | null;
+  verifier: {
+    exitCode: number | null;
+    rewards: Record<string, unknown>;
+    stdout: EvidenceText;
+    stderr: EvidenceText;
+  };
+  finalMessage: string | null;
+};
+
+type CaseDetail = {
+  schemaVersion: number;
+  detailId: string;
+  task: {
+    name: string;
+    contentDigest: string;
+    instruction: EvidenceText;
+    taskToml: EvidenceText;
+  };
+  requestedTrial: number;
+  actualTrial: number;
+  thinking: string;
+  profileLabel: string;
+  classification: string;
+  finishedAt: string | null;
+  durationMs: number | null;
+  schedule: {
+    queueDurationMs: number | null;
+    configuredGuestMemoryMb: number | null;
+    admittedPairMemoryMb: number | null;
+    memoryAttempt: number | null;
+    maxConcurrency: number | null;
+    maxMemoryMb: number | null;
+    replacementFor: number | null;
+  };
+  history: Array<{
+    trial: number;
+    replacementFor: number | null;
+    memoryAttempt: number;
+    classification: string;
+    nanocodexOutcome: string;
+    codexOutcome: string;
+    finishedAt: string | null;
+    durationMs: number | null;
+  }>;
+  nanocodex: CaseArm;
+  codex: CaseArm;
 };
 
 type LiveRow = {
@@ -198,7 +274,11 @@ function rowMatchesFilter(row: LiveRow, filter: MatrixFilter) {
   if (filter === "all") return true;
   if (filter === "active") return row.cells.some((cell) => cell.state === "running");
   if (filter === "issues") {
-    return row.cells.some((cell) => ["retrying", "stale"].includes(cell.state));
+    return row.cells.some(
+      (cell) =>
+        ["retrying", "stale"].includes(cell.state) ||
+        (cell.state === "completed" && cell.classification !== "both_passed"),
+    );
   }
   return row.cells.every((cell) => cell.state === "completed");
 }
@@ -211,9 +291,108 @@ function ArmMark({ label, state }: { label: string; state: ArmState }) {
   );
 }
 
-function CellDetail({ row, cell, onClose }: { row: LiveRow; cell: LiveCell; onClose: () => void }) {
+function formatInteger(value: number | null) {
+  return value === null ? "—" : value.toLocaleString();
+}
+
+function formatRewards(rewards: Record<string, unknown>) {
+  const entries = Object.entries(rewards);
+  return entries.length ? entries.map(([key, value]) => `${key} ${String(value)}`).join(" · ") : "—";
+}
+
+function EvidenceBlock({ title, evidence, open = false }: { title: string; evidence: EvidenceText; open?: boolean }) {
+  if (!evidence?.text) return null;
   return (
-    <aside className={`live-cell-detail ${cell.state}`} aria-label="Selected evaluation coordinate">
+    <details className="live-evidence-block" open={open}>
+      <summary>{title}{evidence.truncated ? " · truncated" : ""}</summary>
+      <pre>{evidence.text}</pre>
+    </details>
+  );
+}
+
+function CaseArmPanel({ label, arm }: { label: "Nanocodex" | "Codex"; arm: CaseArm }) {
+  const failed = arm.status !== "passed" || arm.outcome !== "passed";
+  return (
+    <section className={`live-case-arm ${failed ? "failed" : "passed"}`}>
+      <header>
+        <div>
+          <span>{label}</span>
+          <strong>{arm.status.replaceAll("_", " ")}</strong>
+        </div>
+        <span className="live-case-outcome">{arm.outcome.replaceAll("_", " ")}</span>
+      </header>
+      <dl className="live-case-metrics">
+        <div><dt>Model</dt><dd>{arm.model ?? "—"}</dd></div>
+        <div><dt>Agent time</dt><dd>{formatDuration(arm.durationMs)}</dd></div>
+        <div><dt>Tool calls</dt><dd>{formatInteger(arm.toolCalls)}</dd></div>
+        <div><dt>Total tokens</dt><dd>{formatInteger(arm.usage.totalTokens)}</dd></div>
+        <div><dt>Cached input</dt><dd>{formatInteger(arm.usage.cachedInputTokens)}</dd></div>
+        <div><dt>Guest peak</dt><dd>{arm.memory.guestPeakUsedMib === null ? "—" : `${arm.memory.guestPeakUsedMib} MiB`}</dd></div>
+        <div><dt>Verifier</dt><dd>{arm.verifier.exitCode === null ? "—" : `exit ${arm.verifier.exitCode}`}</dd></div>
+        <div><dt>Reward</dt><dd>{formatRewards(arm.verifier.rewards)}</dd></div>
+      </dl>
+      {arm.exception ? (
+        <div className="live-case-exception">
+          <AlertTriangle aria-hidden="true" />
+          <div>
+            <strong>{arm.exception.kind ?? "agent exception"}</strong>
+            <p>{arm.exception.message ?? arm.exception.outcome ?? "No exception message retained."}</p>
+          </div>
+        </div>
+      ) : null}
+      <EvidenceBlock title="Verifier stdout" evidence={arm.verifier.stdout} open={failed} />
+      <EvidenceBlock title="Verifier stderr" evidence={arm.verifier.stderr} open={failed} />
+      {arm.finalMessage ? (
+        <details className="live-evidence-block" open={failed && !arm.verifier.stdout?.text}>
+          <summary>Final agent message</summary>
+          <pre>{arm.finalMessage}</pre>
+        </details>
+      ) : null}
+    </section>
+  );
+}
+
+function CaseInspector({ row, cell, onClose }: { row: LiveRow; cell: LiveCell; onClose: () => void }) {
+  const [detail, setDetail] = useState<CaseDetail | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+    setDetail(null);
+    setError(null);
+    setLoading(Boolean(cell.detailId));
+    if (!cell.detailId) return () => {
+      active = false;
+      controller.abort();
+    };
+    fetch(`/api/evals/case?id=${encodeURIComponent(cell.detailId)}`, {
+      cache: "no-store",
+      signal: controller.signal,
+    })
+      .then((response) => {
+        if (!response.ok) throw new Error(`case detail returned ${response.status}`);
+        return response.json() as Promise<CaseDetail>;
+      })
+      .then((next) => {
+        if (active) setDetail(next);
+      })
+      .catch((reason) => {
+        if (reason instanceof DOMException && reason.name === "AbortError") return;
+        if (active) setError(reason instanceof Error ? reason.message : String(reason));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [cell.detailId]);
+
+  return (
+    <article className={`live-case-detail ${cell.state}`} aria-label="Selected evaluation coordinate">
       <header>
         <div>
           <p className="eyebrow">{row.thinking} effort · {row.profileLabel}{cell.trial}</p>
@@ -223,30 +402,52 @@ function CellDetail({ row, cell, onClose }: { row: LiveRow; cell: LiveCell; onCl
           <X aria-hidden="true" />
         </button>
       </header>
-      <div className="live-cell-detail-status">
+      <div className="live-case-detail-status">
         <strong>{cell.state}</strong>
         <span>{cell.classification?.replaceAll("_", " ") ?? "awaiting evidence"}</span>
         <span>{cell.attempts || 0} attempt{cell.attempts === 1 ? "" : "s"}</span>
         <span>{formatDuration(cell.durationMs)}</span>
       </div>
-      <div className="live-arm-details">
-        <section>
-          <span className={`live-arm-state ${cell.nanocodex}`}>N</span>
-          <div>
-            <strong>Nanocodex · {cell.nanocodexPhase?.phase ?? cell.nanocodex}</strong>
-            <p>{cell.nanocodexPhase?.summary ?? "No live phase detail"}</p>
+      {!cell.detailId ? (
+        <div className="live-case-live">
+          <section><strong>Nanocodex · {cell.nanocodexPhase?.phase ?? cell.nanocodex}</strong><p>{cell.nanocodexPhase?.summary ?? "No completed evidence yet."}</p></section>
+          <section><strong>Codex · {cell.codexPhase?.phase ?? cell.codex}</strong><p>{cell.codexPhase?.summary ?? "No completed evidence yet."}</p></section>
+        </div>
+      ) : null}
+      {loading ? <p className="live-case-loading">Loading retained case evidence…</p> : null}
+      {error ? <p className="live-case-error"><AlertTriangle aria-hidden="true" /> {error}</p> : null}
+      {detail ? (
+        <>
+          {detail.task.instruction ? (
+            <section className="live-case-task">
+              <p className="rail-label">Task instruction</p>
+              <pre>{detail.task.instruction.text}</pre>
+            </section>
+          ) : null}
+          <div className="live-case-arms">
+            <CaseArmPanel label="Nanocodex" arm={detail.nanocodex} />
+            <CaseArmPanel label="Codex" arm={detail.codex} />
           </div>
-        </section>
-        <section>
-          <span className={`live-arm-state ${cell.codex}`}>C</span>
-          <div>
-            <strong>Codex · {cell.codexPhase?.phase ?? cell.codex}</strong>
-            <p>{cell.codexPhase?.summary ?? "No live phase detail"}</p>
-          </div>
-        </section>
-      </div>
-      {cell.message ? <p className="live-cell-message"><AlertTriangle aria-hidden="true" /> {cell.message}</p> : null}
-    </aside>
+          {detail.history.length > 1 ? (
+            <section className="live-case-history">
+              <p className="rail-label">Attempt and replacement history</p>
+              <ol>
+                {detail.history.map((attempt, index) => (
+                  <li key={`${attempt.trial}-${attempt.memoryAttempt}-${index}`}>
+                    <strong>trial {attempt.trial}</strong>
+                    <span>{attempt.classification.replaceAll("_", " ")}</span>
+                    <span>N {attempt.nanocodexOutcome.replaceAll("_", " ")}</span>
+                    <span>C {attempt.codexOutcome.replaceAll("_", " ")}</span>
+                    <span>{formatDuration(attempt.durationMs)}</span>
+                  </li>
+                ))}
+              </ol>
+            </section>
+          ) : null}
+          <EvidenceBlock title="Task configuration" evidence={detail.task.taskToml} />
+        </>
+      ) : null}
+    </article>
   );
 }
 
@@ -254,7 +455,8 @@ export function LiveEvals({ connection }: { connection: LiveEvalConnection }) {
   const snapshot = connection.snapshot!;
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<MatrixFilter>("all");
-  const [selected, setSelected] = useState<{ row: LiveRow; cell: LiveCell } | null>(null);
+  const [selected, setSelected] = useState<{ taskName: string; profile: string; trial: number } | null>(null);
+  const detailRef = useRef<HTMLDivElement>(null);
   const normalizedQuery = query.trim().toLowerCase();
   const visibleRows = useMemo(
     () =>
@@ -265,6 +467,21 @@ export function LiveEvals({ connection }: { connection: LiveEvalConnection }) {
       ),
     [filter, normalizedQuery, snapshot.rows],
   );
+  const selectedCase = useMemo(() => {
+    if (!selected) return null;
+    const row = snapshot.rows.find(
+      (candidate) => candidate.taskName === selected.taskName && candidate.profile === selected.profile,
+    );
+    const cell = row?.cells.find((candidate) => candidate.trial === selected.trial);
+    return row && cell ? { row, cell } : null;
+  }, [selected, snapshot.rows]);
+
+  useEffect(() => {
+    if (!selectedCase) return;
+    window.requestAnimationFrame(() =>
+      detailRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }),
+    );
+  }, [selectedCase?.row.taskName, selectedCase?.row.profile, selectedCase?.cell.trial]);
   const completionPercent = snapshot.summary.total
     ? (snapshot.summary.completed / snapshot.summary.total) * 100
     : 0;
@@ -351,12 +568,6 @@ export function LiveEvals({ connection }: { connection: LiveEvalConnection }) {
         <div className="live-progress-track"><span style={{ width: `${completionPercent}%` }} /></div>
       </section>
 
-      {selected ? (
-        <div className="page-grid">
-          <CellDetail row={selected.row} cell={selected.cell} onClose={() => setSelected(null)} />
-        </div>
-      ) : null}
-
       <section className="live-matrix-section page-grid">
         <header className="live-matrix-toolbar">
           <div>
@@ -396,6 +607,16 @@ export function LiveEvals({ connection }: { connection: LiveEvalConnection }) {
           <span><i className="retrying" /> replacement</span>
         </div>
 
+        {selectedCase ? (
+          <div className="live-case-slot" ref={detailRef}>
+            <CaseInspector
+              row={selectedCase.row}
+              cell={selectedCase.cell}
+              onClose={() => setSelected(null)}
+            />
+          </div>
+        ) : null}
+
         <div className="live-matrix-scroll">
           <table className="live-matrix">
             <thead>
@@ -420,7 +641,16 @@ export function LiveEvals({ connection }: { connection: LiveEvalConnection }) {
                           type="button"
                           className={`live-matrix-cell ${cell.state} ${cell.classification ?? ""}`}
                           title={cellTitle(row, cell)}
-                          onClick={() => setSelected({ row, cell })}
+                          aria-pressed={
+                            selected?.taskName === row.taskName &&
+                            selected.profile === row.profile &&
+                            selected.trial === cell.trial
+                          }
+                          onClick={() => setSelected({
+                            taskName: row.taskName,
+                            profile: row.profile,
+                            trial: cell.trial,
+                          })}
                         >
                           <span className="live-cell-number">{cell.trial}</span>
                           <span className="live-cell-arms">

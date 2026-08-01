@@ -28,11 +28,11 @@ async function makeSweep(parent, name, taskName = `terminal-bench/${name}`) {
 }
 
 function report(taskName, trial, overrides = {}) {
-  const passed = {
+  const passed = () => ({
     summary: { status: "passed", outcome: "passed" },
     outcome: { attempt: { outcome: "passed", exception: null } },
     memory: { guest_peak_used_mib: 400, guest_total_mib: 626, oom_detected: false },
-  };
+  });
   return {
     task: { name: taskName, content_digest: "digest" },
     trial,
@@ -46,8 +46,8 @@ function report(taskName, trial, overrides = {}) {
     classification: "both_passed",
     finished_at: new Date().toISOString(),
     duration_ms: 10_000,
-    nanocodex: passed,
-    codex: passed,
+    nanocodex: passed(),
+    codex: passed(),
     artifacts: {},
     ...overrides,
   };
@@ -65,10 +65,26 @@ test("discovers split sweeps and folds replacement evidence into stable cells", 
   const first = await makeSweep(temporary, "first");
   const second = await makeSweep(temporary, "second");
 
+  const taskRoot = path.join(temporary, "task-source");
+  await fs.mkdir(taskRoot);
+  await fs.writeFile(path.join(taskRoot, "instruction.md"), "Repair the retained fixture.\n");
+  await fs.writeFile(path.join(taskRoot, "task.toml"), "version = \"1\"\n");
+  const firstDirectory = "first__high__nanocodex_code_mode__codex_code_mode__001__valid";
+  const verifierDirectory = path.join(first.root, firstDirectory, "nanocodex", "verifier");
+  await fs.mkdir(verifierDirectory, { recursive: true });
+  const verifierOutput = path.join(verifierDirectory, "test-stdout.txt");
+  await fs.writeFile(verifierOutput, "fixture verifier output\n");
+  const firstReport = report(first.taskName, 1);
+  firstReport.task.root = taskRoot;
+  firstReport.nanocodex.outcome.attempt.agent = { final_message: "fixture final message" };
+  firstReport.nanocodex.outcome.attempt.artifacts = { verifier_output: verifierOutput };
+  firstReport.codex.outcome.attempt.artifacts = {
+    verifier_output: path.join(taskRoot, "instruction.md"),
+  };
   await writeAttempt(
     first.root,
-    "first__high__nanocodex_code_mode__codex_code_mode__001__valid",
-    report(first.taskName, 1),
+    firstDirectory,
+    firstReport,
   );
   const failedArm = {
     summary: { status: "errored", outcome: "infrastructure_error" },
@@ -163,4 +179,15 @@ test("discovers split sweeps and folds replacement evidence into stable cells", 
     },
     { total: 4, completed: 2, running: 1, retrying: 0, queued: 1, stale: 0 },
   );
+
+  const firstDetail = await store.caseDetail(snapshot.rows[0].cells[0].detailId);
+  assert.equal(firstDetail.task.instruction.text, "Repair the retained fixture.\n");
+  assert.equal(firstDetail.nanocodex.verifier.stdout.text, "fixture verifier output\n");
+  assert.equal(firstDetail.nanocodex.finalMessage, "fixture final message");
+  assert.equal(firstDetail.codex.verifier.stdout, null);
+  const replacementDetail = await store.caseDetail(snapshot.rows[1].cells[0].detailId);
+  assert.equal(replacementDetail.requestedTrial, 1);
+  assert.equal(replacementDetail.actualTrial, 3);
+  assert.deepEqual(replacementDetail.history.map((attempt) => attempt.trial), [1, 3]);
+  assert.equal(await store.caseDetail("000000000000000000000000"), null);
 });

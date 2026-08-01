@@ -157,6 +157,24 @@ async function main() {
       response.end(JSON.stringify(snapshot.health));
       return;
     }
+    if (request.method === "GET" && url.pathname === "/api/evals/case") {
+      const detailId = url.searchParams.get("id");
+      if (!detailId || !/^[a-f0-9]{24}$/.test(detailId)) {
+        response.writeHead(400, jsonHeaders);
+        response.end(JSON.stringify({ error: "invalid_case_id" }));
+        return;
+      }
+      try {
+        const detail = await store.caseDetail(detailId);
+        response.writeHead(detail ? 200 : 404, jsonHeaders);
+        response.end(JSON.stringify(detail ?? { error: "case_not_found" }));
+      } catch (error) {
+        process.stderr.write(`eval case detail failed: ${error.stack ?? error}\n`);
+        response.writeHead(500, jsonHeaders);
+        response.end(JSON.stringify({ error: "case_detail_failed" }));
+      }
+      return;
+    }
     if (request.method === "GET" && staticRoot && (await serveStatic(staticRoot, url.pathname, response))) {
       return;
     }

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5,6 +6,9 @@ import path from "node:path";
 const MANIFEST = "differential-sweep.json";
 const REPORT = "comparison.json";
 const PROGRESS = "progress.jsonl";
+const MAX_INSTRUCTION_BYTES = 128 * 1024;
+const MAX_VERIFIER_BYTES = 256 * 1024;
+const MAX_MESSAGE_CHARS = 32 * 1024;
 
 const asArray = (value) => (Array.isArray(value) ? value : []);
 const asObject = (value) =>
@@ -89,6 +93,7 @@ export async function discoverSweeps(inputs) {
     const tasks = asArray(manifest.tasks).map((task) => ({
       name: String(task.name),
       contentDigest: String(task.content_digest),
+      root: text(task.root),
     }));
     const profiles = asArray(manifest.profiles).map((profile) => ({
       thinking: String(profile.thinking),
@@ -141,6 +146,7 @@ function parseReport(raw, reportPath) {
     codex.oom;
   const classification = text(raw.classification) ?? "incomplete";
   return {
+    detailId: createHash("sha256").update(reportPath).digest("hex").slice(0, 24),
     reportPath,
     taskName: String(task.name),
     taskDigest: String(task.content_digest),
@@ -309,6 +315,100 @@ function completedArmState(arm) {
   return "failed";
 }
 
+function boundedString(value, maxChars = MAX_MESSAGE_CHARS) {
+  const content = text(value);
+  if (!content) return null;
+  return content.length > maxChars ? `${content.slice(0, maxChars)}\n… truncated` : content;
+}
+
+async function readBoundedFile(file, maxBytes) {
+  let handle;
+  try {
+    handle = await fs.open(file, "r");
+    const stat = await handle.stat();
+    if (!stat.isFile()) return null;
+    const bytes = Math.min(stat.size, maxBytes + 1);
+    const buffer = Buffer.alloc(bytes);
+    const { bytesRead } = await handle.read(buffer, 0, bytes, 0);
+    const truncated = stat.size > maxBytes;
+    return {
+      text: buffer.subarray(0, Math.min(bytesRead, maxBytes)).toString("utf8"),
+      truncated,
+    };
+  } catch (error) {
+    if (["ENOENT", "EACCES"].includes(error?.code)) return null;
+    throw error;
+  } finally {
+    await handle?.close();
+  }
+}
+
+async function readKnownFile(root, file, maxBytes) {
+  if (!root || !file) return null;
+  try {
+    const [realRoot, realFile] = await Promise.all([fs.realpath(root), fs.realpath(file)]);
+    if (realFile !== realRoot && !realFile.startsWith(`${realRoot}${path.sep}`)) return null;
+    return await readBoundedFile(realFile, maxBytes);
+  } catch (error) {
+    if (["ENOENT", "EACCES"].includes(error?.code)) return null;
+    throw error;
+  }
+}
+
+function detailUsage(summary) {
+  const usage = asObject(summary.usage);
+  return {
+    inputTokens: number(usage.input_tokens) ?? 0,
+    cachedInputTokens: number(usage.cached_input_tokens) ?? 0,
+    outputTokens: number(usage.output_tokens) ?? 0,
+    reasoningOutputTokens: number(usage.reasoning_output_tokens) ?? 0,
+    totalTokens: number(usage.total_tokens) ?? 0,
+  };
+}
+
+async function detailArm(rawArm, reportDirectory) {
+  const arm = asObject(rawArm);
+  const summary = asObject(arm.summary);
+  const attempt = asObject(asObject(arm.outcome).attempt);
+  const exception = asObject(attempt.exception);
+  const verifier = asObject(attempt.verifier);
+  const artifacts = asObject(attempt.artifacts);
+  const output = text(artifacts.verifier_output);
+  const stdout = await readKnownFile(reportDirectory, output, MAX_VERIFIER_BYTES);
+  const stderr = output
+    ? await readKnownFile(reportDirectory, path.join(path.dirname(output), "test-stderr.txt"), MAX_VERIFIER_BYTES)
+    : null;
+  return {
+    status: text(summary.status) ?? text(attempt.status) ?? "unknown",
+    outcome: text(summary.outcome) ?? text(attempt.outcome) ?? "unknown",
+    model: text(summary.model),
+    durationMs: number(summary.duration_ms),
+    toolCalls: number(summary.tool_calls),
+    usage: detailUsage(summary),
+    memory: {
+      hostPeakRssMib: number(asObject(arm.memory).host_peak_rss_mib),
+      guestPeakUsedMib: number(asObject(arm.memory).guest_peak_used_mib),
+      guestTotalMib: number(asObject(arm.memory).guest_total_mib),
+      oomDetected: asObject(arm.memory).oom_detected === true,
+    },
+    exception: Object.keys(exception).length
+      ? {
+          kind: text(exception.kind),
+          outcome: text(exception.outcome),
+          message: boundedString(exception.message),
+          occurredAt: text(exception.occurred_at),
+        }
+      : null,
+    verifier: {
+      exitCode: number(verifier.exit_code) ?? number(summary.verifier_exit_code),
+      rewards: asObject(verifier.rewards),
+      stdout,
+      stderr,
+    },
+    finalMessage: boundedString(asObject(attempt.agent).final_message),
+  };
+}
+
 function buildRows(catalog, evidence, nowMs) {
   const rows = [];
   const recentFailures = [];
@@ -398,6 +498,7 @@ function buildRows(catalog, evidence, nowMs) {
           updatedAt: active.progress.latest.observedAt,
           durationMs: active.progress.latest.elapsedMs,
           message: active.stale ? "No progress heartbeat within the stale threshold" : null,
+          detailId: newest?.detailId ?? null,
         };
       }
 
@@ -419,6 +520,7 @@ function buildRows(catalog, evidence, nowMs) {
           updatedAt: valid.finishedAt,
           durationMs: valid.durationMs,
           message: null,
+          detailId: valid.detailId,
         };
       }
 
@@ -436,6 +538,7 @@ function buildRows(catalog, evidence, nowMs) {
           updatedAt: newest.finishedAt,
           durationMs: newest.durationMs,
           message: "Infrastructure or evidence failure; waiting for replacement",
+          detailId: newest.detailId,
         };
       }
 
@@ -452,6 +555,7 @@ function buildRows(catalog, evidence, nowMs) {
         updatedAt: null,
         durationMs: null,
         message: null,
+        detailId: null,
       };
     });
 
@@ -516,6 +620,7 @@ export class LiveEvalStore {
     this.sweeps = sweeps;
     this.staleAfterMs = staleAfterMs;
     this.reportCache = new Map();
+    this.detailIndex = new Map();
     this.tombstones = new Set();
     this.cpuSample = null;
     this.sequence = 0;
@@ -552,6 +657,82 @@ export class LiveEvalStore {
       ...memory,
       diskTotalBytes: disk ? Number(disk.blocks) * Number(disk.bsize) : null,
       diskAvailableBytes: disk ? Number(disk.bavail) * Number(disk.bsize) : null,
+    };
+  }
+
+  async caseDetail(detailId) {
+    const selected = this.detailIndex.get(detailId);
+    if (!selected) return null;
+    const raw = JSON.parse(await fs.readFile(selected.reportPath, "utf8"));
+    const task = asObject(raw.task);
+    const policy = asObject(raw.policy);
+    const schedule = asObject(raw.schedule);
+    const related = [...this.reportCache.values()].filter(
+      (report) => report.taskName === selected.taskName && report.profile === selected.profile,
+    );
+    const latest = latestReportsByTrial(related);
+    const sweep = this.sweeps.find((candidate) =>
+      candidate.tasks.some((entry) => entry.name === selected.taskName),
+    );
+    const requestedTrials = sweep?.trials ?? selected.trial;
+    const requestedTrial = lineageRoot(selected.trial, latest, requestedTrials) ?? selected.trial;
+    const history = related
+      .filter((report) => lineageRoot(report.trial, latest, requestedTrials) === requestedTrial)
+      .sort(
+        (left, right) =>
+          left.trial - right.trial ||
+          left.memoryAttempt - right.memoryAttempt ||
+          left.finishedMs - right.finishedMs,
+      )
+      .map((report) => ({
+        trial: report.trial,
+        replacementFor: report.replacementFor,
+        memoryAttempt: report.memoryAttempt,
+        classification: report.classification,
+        nanocodexOutcome: report.nanocodex.outcome,
+        codexOutcome: report.codex.outcome,
+        finishedAt: report.finishedAt,
+        durationMs: report.durationMs,
+      }));
+    const reportDirectory = path.dirname(selected.reportPath);
+    const taskRoot = text(task.root);
+    const [instruction, taskToml, nanocodex, codex] = await Promise.all([
+      readKnownFile(taskRoot, taskRoot ? path.join(taskRoot, "instruction.md") : null, MAX_INSTRUCTION_BYTES),
+      readKnownFile(taskRoot, taskRoot ? path.join(taskRoot, "task.toml") : null, MAX_INSTRUCTION_BYTES),
+      detailArm(raw.nanocodex, reportDirectory),
+      detailArm(raw.codex, reportDirectory),
+    ]);
+    return {
+      schemaVersion: 1,
+      detailId,
+      task: {
+        name: String(task.name),
+        contentDigest: String(task.content_digest),
+        instruction,
+        taskToml,
+      },
+      requestedTrial,
+      actualTrial: Number(raw.trial),
+      thinking: String(raw.thinking),
+      profileLabel:
+        policy.nanocodex_tool_mode === "code_mode" && policy.codex_tool_mode === "code_mode"
+          ? "CM"
+          : "CMO",
+      classification: text(raw.classification) ?? "incomplete",
+      finishedAt: text(raw.finished_at),
+      durationMs: number(raw.duration_ms),
+      schedule: {
+        queueDurationMs: number(schedule.queue_duration_ms),
+        configuredGuestMemoryMb: number(schedule.configured_guest_memory_mb),
+        admittedPairMemoryMb: number(schedule.admitted_pair_memory_mb),
+        memoryAttempt: number(schedule.memory_attempt),
+        maxConcurrency: number(schedule.max_concurrency),
+        maxMemoryMb: number(schedule.max_memory_mb),
+        replacementFor: number(schedule.infrastructure_replacement_for),
+      },
+      history,
+      nanocodex,
+      codex,
     };
   }
 
@@ -595,6 +776,7 @@ export class LiveEvalStore {
           try {
             report = parseReport(JSON.parse(await fs.readFile(reportPath, "utf8")), reportPath);
             this.reportCache.set(reportPath, report);
+            this.detailIndex.set(report.detailId, report);
           } catch (error) {
             if (error?.code !== "ENOENT") throw error;
           }
